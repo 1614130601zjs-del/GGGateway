@@ -1,0 +1,565 @@
+package com.gggateway.gateway
+
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import java.time.Instant
+import java.time.ZoneId
+import kotlin.test.Test
+import kotlin.test.assertContains
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class ProtocolTest {
+    @Test fun nativeAliasesDoNotRewriteToolBusinessFields() {
+        val body = parseJson("""
+          {
+            "contents":[{"role":"model","parts":[{"function_call":{"name":"query","args":{"top_k":3,"mime_type":"custom"}}}]}],
+            "tools":[{"function_declarations":[{"name":"query","parameters":{"type":"object","properties":{"top_k":{"type":"integer"},"mime_type":{"type":"string"}},"required":["top_k","missing"]}}]}],
+            "generationConfig": null,
+            "generation_config":{"thinking_config":{"thinking_level":"xhigh"}}
+          }
+        """) as JsonObject
+        val spec = ModelSpec("pg-gemini-4-neon-xhigh", CatalogModel("gemini-4-neon"), "XHIGH")
+        val gemini = RequestConversion.gemini(ApiProtocol.GEMINI, body, spec, ThoughtSignatures())
+        assertEquals(3, gemini["contents"].at(0)["parts"].at(0)["functionCall"]["args"]["top_k"].integer)
+        val request = WireEncoder.encode(gemini, spec.model.name)
+        assertEquals(6, request.at(3).at(16).at(3).integer)
+        val schema = request.at(6).at(0).at(1).at(0).at(2)
+        assertEquals(listOf("top_k"), schema.at(7).items.map { it.text })
+        assertEquals(setOf("top_k", "mime_type"), schema.at(6).items.map { it.at(0).text }.toSet())
+        assertNotNull(request.at(1).at(0).at(0).at(0).at(14).text)
+    }
+
+    @Test fun nullableUnionAndAllOfPreservePropertiesWhileRefsStayBounded() {
+        val schema = parseJson("""
+          {"allOf": [
+            {"required":["one","two","missing"],"properties":{"one":{"anyOf":[{"type":"string"},{"type":"null"}]}}},
+            {"properties":{"two":{"type":["integer","null"]},"node":{"${'$'}ref":"#/${'$'}defs/Node"}}}
+          ], "${'$'}defs":{"Node":{"type":"object","properties":{"left":{"${'$'}ref":"#/${'$'}defs/Node"},"right":{"${'$'}ref":"#/${'$'}defs/Node"}}}}}
+        """) as JsonObject
+        val cleaned = ToolSchema.clean(schema)
+        assertEquals(setOf("one", "two"), cleaned["required"].items.map { it.text }.toSet())
+        assertEquals(true, cleaned["properties"]["one"]["nullable"].boolean)
+        assertEquals("INTEGER", cleaned["properties"]["two"]["type"].text)
+        assertTrue(cleaned.toString().length < 2000)
+    }
+
+    @Test fun nestedAllOfAndReferencedNullAreResolvedBeforeRequiredFiltering() {
+        val schema = parseJson("""
+          {
+            "allOf":[
+              {"properties":{"params":{"required":["host","port","missing"],"properties":{
+                "host":{"anyOf":[{"type":"string"},{"${'$'}ref":"#/${'$'}defs/nothing"}]}
+              }}}},
+              {"properties":{"params":{"type":"object","properties":{"port":{"type":"integer"}}}}}
+            ],
+            "${'$'}defs":{"nothing":{"type":"null"}}
+          }
+        """) as JsonObject
+        val fields = ToolSchema.clean(schema)["properties"]["params"]
+        assertEquals(listOf("host", "port"), fields["required"].items.map { it.text })
+        assertEquals(setOf("host", "port"), fields["properties"].fields.keys)
+        assertEquals("STRING", fields["properties"]["host"]["type"].text)
+        assertEquals(true, fields["properties"]["host"]["nullable"].boolean)
+    }
+
+    @Test fun legacyThinkingSuffixUsesBudgetOnTheWire() {
+        val defaultCatalog = Catalog.merge(emptyList())
+        assertNull(defaultCatalog.resolve("pg-gemini-2.5-flash-low"))
+        assertNull(defaultCatalog.resolve("pg-gemini-2.5-flash-nothinking"))
+        assertNull(defaultCatalog.resolve("pg-gemini-2.5-flash-lite-nothinking"))
+        assertNull(defaultCatalog.resolve("pg-gemini-2.5-pro-nothinking"))
+        assertNull(defaultCatalog.resolve("pg-gemini-4-neon-nothinking"))
+        val spec = ModelSpec("pg-gemini-2.5-flash-low", CatalogModel("gemini-2.5-flash"), thinking = "LOW")
+        val request = parseJson("""{"contents":[{"parts":[{"text":"test"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH","thinkingBudget":3000}}}""") as JsonObject
+        val gemini = RequestConversion.gemini(ApiProtocol.GEMINI, request, spec, ThoughtSignatures())
+        val thinking = WireEncoder.encode(gemini, spec.model.name).at(3).at(16)
+        assertEquals(1024, thinking.at(1).integer)
+        assertNull(thinking.at(3).present)
+    }
+
+    @Test fun nativeLegacyThinkingLevelsUseBudgetAndPreserveExplicitBudget() {
+        assertNull(Catalog.merge(emptyList()).resolve("pg-gemini-2.5-pro"))
+        assertNull(Catalog.merge(emptyList()).resolve("pg-gemini-2.5-flash"))
+        assertNull(Catalog.merge(emptyList()).resolve("pg-gemini-2.5-flash-lite"))
+        val spec = ModelSpec("pg-gemma-4-31b-it", CatalogModel("gemma-4-31b-it", thinkingLevels = emptyList()))
+        for ((fields, expected) in listOf(
+            "\"thinkingLevel\":\"LOW\"" to 1024,
+            "\"thinkingLevel\":\"HIGH\",\"thinkingBudget\":3000" to 3000,
+        )) {
+            val body = parseJson("""{"contents":[{"parts":[{"text":"test"}]}],"generationConfig":{"thinkingConfig":{$fields}}}""") as JsonObject
+            val converted = RequestConversion.gemini(ApiProtocol.GEMINI, body, spec, ThoughtSignatures())
+            val thinking = WireEncoder.encode(converted, spec.model.name).at(3).at(16)
+            assertEquals(expected, thinking.at(1).integer)
+            assertNull(thinking.at(3).present)
+        }
+    }
+
+    @Test fun explicitDisabledThinkingIsKeptWithThinkingSuffix() {
+        val spec = assertNotNull(Catalog.merge(emptyList()).resolve("pg-gemini-4-neon-high"))
+        for ((protocol, raw) in mapOf(
+            ApiProtocol.OPENAI to """{"messages":[{"role":"user","content":"test"}],"reasoning_effort":"none"}""",
+            ApiProtocol.GEMINI to """{"contents":[{"parts":[{"text":"test"}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":0}}}""",
+        )) {
+            val gemini = RequestConversion.gemini(protocol, parseJson(raw) as JsonObject, spec, ThoughtSignatures())
+            val thinking = WireEncoder.encode(gemini, spec.model.name).at(3).at(16)
+            assertEquals(0, thinking.at(1).integer)
+            assertNull(thinking.at(3).present)
+        }
+    }
+
+    @Test fun mediaResolutionAndSchemaOrderingAreEncodedOnTheWire() {
+        val body = parseJson("""
+          {"contents":[{"parts":[{"text":"test"}]}],"generationConfig":{
+            "mediaResolution":"MEDIA_RESOLUTION_HIGH",
+            "responseSchema":{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"integer"}},
+              "propertyOrdering":["b","unknown","b",null,1]}
+          }}
+        """) as JsonObject
+        val config = WireEncoder.encode(body, "gemini-4-neon").at(WireEncoder.CONFIG)
+        assertEquals(3, config.at(17).integer)
+        assertEquals(listOf("b", "a"), config.at(8).at(6).items.map { it[0].text })
+        assertEquals(listOf("b"), config.at(8).at(22).items.map { it.text })
+    }
+
+    @Test fun wholeDecimalTokenLimitStillAllowsContinuation() {
+        fun request(limit: Double) = wire(WireEncoder.CONFIG to wire(WireEncoder.MAX_TOKENS to value(limit)))
+        val model = model("gemini-4-neon", continuationLimit = 1_048_576)
+        val plan = assertNotNull(OutputContinuation.create(model, request(65_536.0)))
+        assertEquals(65_536L, plan.totalLimit)
+        assertEquals(32_768L, plan.request(request(65_536.0)).at(WireEncoder.CONFIG).at(WireEncoder.MAX_TOKENS).long)
+        assertNull(OutputContinuation.create(model, request(65_536.5)))
+    }
+
+    @Test fun schemaNullOneOfAndSiblingRefsKeepTheirTypes() {
+        val schema = parseJson("""
+          {"${'$'}ref":"#/${'$'}defs/Field","properties":{
+            "related":{"${'$'}ref":"#/${'$'}defs/Field"},
+            "optional":{"oneOf":null,"anyOf":[{"type":"string"},{"type":"null"}]}
+          },"${'$'}defs":{"Field":{"type":"object","properties":{"name":{"type":"string"}}}}}
+        """) as JsonObject
+        val fields = ToolSchema.clean(schema)["properties"]
+        assertEquals("STRING", fields["related"]["properties"]["name"]["type"].text)
+        assertEquals("STRING", fields["optional"]["type"].text)
+        assertEquals(true, fields["optional"]["nullable"].boolean)
+    }
+
+    @Test fun bufferedOpenAiHonorsGroundingAndLeavesToolOnlyContentEmpty() = runBlocking {
+        val spec = ModelSpec("gemini-4-neon", CatalogModel("gemini-4-neon"))
+        val sources = wireList(wireList(wireList(value("https://example.com/a"), value("a"))))
+        val segment = wireList(value(0), value(0), value(3), value("abc"))
+        val grounding = wire(1 to sources, 2 to wireList(wireList(segment, wireList(value(0)))))
+        for (include in listOf(true, false)) {
+            val response = ResponseConversion(ApiProtocol.OPENAI, spec, false, false, include, false, ThoughtSignatures())
+            response.accept(GenerationChunk(parts = listOf(objectOf("text" to value("abc"))), grounding = grounding)) {}
+            val annotations = response.clientResponse()["choices"][0]["message"]["annotations"].items
+            assertEquals(if (include) 1 else 0, annotations.size)
+        }
+
+        val response = ResponseConversion(ApiProtocol.OPENAI, spec, false, false, false, false, ThoughtSignatures())
+        val tool = objectOf("functionCall" to objectOf("name" to value("test"), "args" to objectOf()))
+        response.accept(GenerationChunk(parts = listOf(tool), finish = "STOP", finishMessage = "upstream diagnostic")) {}
+        val choice = response.clientResponse()["choices"][0]
+        assertEquals("tool_calls", choice["finish_reason"].text)
+        assertEquals("", choice["message"]["content"].text)
+        assertEquals(1, choice["message"]["tool_calls"].items.size)
+    }
+
+    @Test fun unionsInheritedFromAllOfKeepTheirDeepestBranch() {
+        var schema = objectOf("type" to value("string"), "description" to value("deepest branch"))
+        repeat(10) {
+            schema = objectOf("allOf" to wireList(objectOf("anyOf" to wireList(schema, objectOf("type" to value("integer"))))))
+        }
+        var normalized: JsonElement? = ToolSchema.clean(schema)
+        repeat(10) { normalized = normalized["anyOf"][0] }
+        assertEquals("deepest branch", normalized["description"].text)
+    }
+
+    @Test fun adaptiveAndExplicitThinkingLevelsUseAvailableControls() {
+        val base = parseJson("""{"messages":[{"role":"user","content":"test"}],"thinking":{"type":"adaptive"}}""") as JsonObject
+        fun config(model: String, effort: String): JsonElement? {
+            val request = JsonObject(base + ("reasoning_effort" to value(effort)!!))
+            val converted = RequestConversion.gemini(ApiProtocol.OPENAI, request, ModelSpec(model, CatalogModel(model)), ThoughtSignatures())
+            return converted["generationConfig"]["thinkingConfig"]
+        }
+        assertEquals("XHIGH", config("gemini-4-neon", "xhigh")["thinkingLevel"].text)
+        assertEquals("HIGH", config("gemini-4-carbon", "xhigh")["thinkingLevel"].text)
+        assertEquals("HIGH", config("gemini-4-neon", "max")["thinkingLevel"].text)
+        assertEquals(32_000, config("gemini-2.5-flash", "xhigh")["thinkingBudget"].integer)
+        val disabled = config("gemini-4-neon", " none ")
+        assertEquals(false, disabled["includeThoughts"].boolean)
+        assertEquals(0, disabled["thinkingBudget"].integer)
+
+        val explicit = parseJson("""{"messages":[{"role":"user","content":"test"}],"thinking_level":"MAX"}""") as JsonObject
+        val spec = ModelSpec("gemini-4-neon", CatalogModel("gemini-4-neon"))
+        val converted = RequestConversion.gemini(ApiProtocol.OPENAI, explicit, spec, ThoughtSignatures())
+        assertEquals("HIGH", converted["generationConfig"]["thinkingConfig"]["thinkingLevel"].text)
+    }
+
+    @Test fun nativeNullThoughtsDefaultsToTrue() {
+        val spec = ModelSpec("gemini-4-neon", CatalogModel("gemini-4-neon"))
+        val native = parseJson("""{"contents":[{"parts":[{"text":"test"}]}],"generationConfig":{"thinkingConfig":{"includeThoughts":null}}}""") as JsonObject
+        val nativeConverted = RequestConversion.gemini(ApiProtocol.GEMINI, native, spec, ThoughtSignatures())
+        assertEquals(true, nativeConverted["generationConfig"]["thinkingConfig"]["includeThoughts"].boolean)
+    }
+
+    @Test fun nativeUsageStaysInItsFrameAndEmptyGroundingDoesNotEmit() = runBlocking {
+        val spec = ModelSpec("gemini-4-neon", CatalogModel("gemini-4-neon"))
+        val conversion = ResponseConversion(ApiProtocol.GEMINI, spec, true, true, false, false, ThoughtSignatures())
+        val events = mutableListOf<OutputEvent>()
+        conversion.accept(GenerationChunk(grounding = wire(0 to wireList(value(""), value(""))), usage = Usage(input = 2))) { events.add(it) }
+        assertTrue(events.isEmpty())
+        conversion.accept(GenerationChunk(parts = listOf(objectOf("text" to value("answer"))), usage = Usage(input = 2, output = 6))) { events.add(it) }
+        conversion.accept(GenerationChunk(finish = "STOP", usage = Usage(input = 2, output = 9))) { events.add(it) }
+        conversion.finish { events.add(it) }
+        assertEquals(2, events.size)
+        assertEquals(6L, events.first().body["usageMetadata"]["candidatesTokenCount"].long)
+        assertEquals(9L, events.last().body["usageMetadata"]["candidatesTokenCount"].long)
+        assertEquals("STOP", events.last().body["candidates"][0]["finishReason"].text)
+    }
+
+    @Test fun openAiExplainsLatchedPromptBlockAndReportsModelNotFound() = runBlocking {
+        val spec = ModelSpec("gemini-4-neon", CatalogModel("gemini-4-neon"))
+        val conversion = ResponseConversion(ApiProtocol.OPENAI, spec, false, false, false, false, ThoughtSignatures())
+        val block = objectOf("blockReason" to value("SAFETY"), "blockReasonMessage" to value("The original block message."))
+        conversion.accept(GenerationChunk(feedback = block, finish = "SAFETY")) {}
+        conversion.accept(GenerationChunk(feedback = objectOf("blockReason" to value("BLOCK_REASON_UNSPECIFIED")), finish = "STOP")) {}
+        val payload = assertNotNull(conversion.clientResponse())
+        assertEquals("content_filter", payload["choices"][0]["finish_reason"].text)
+        assertEquals("The original block message.", payload["choices"][0]["message"]["content"].text)
+        assertEquals("model_not_found", clientError(ApiProtocol.OPENAI, GatewayFailure(404, "Model not found"))["error"]["code"].text)
+    }
+
+    @Test fun groundingOnlyEmitsNewlyResolvedSourceIndices() {
+        val grounding = Grounding()
+        val segment = wireList(value(0), value(0), value(3), value("abc"))
+        val support = wireList(segment, wireList(value(0), value(1)), wireList(value(0.9), value(0.8)))
+        fun sources(path: String) = wire(1 to wireList(wireList(wireList(value("https://example.com/$path"), value(path)))))
+        assertNull(grounding.add(wire(2 to wireList(support))))
+        assertEquals(listOf(0), grounding.add(sources("one"))["groundingSupports"][0]["groundingChunkIndices"].items.map { it.integer })
+        assertEquals(listOf(1), grounding.add(sources("two"))["groundingSupports"][0]["groundingChunkIndices"].items.map { it.integer })
+        val merged = grounding.json()["groundingSupports"].items.single()
+        assertEquals(listOf(0, 1), merged["groundingChunkIndices"].items.map { it.integer })
+        assertEquals(listOf(0.9, 0.8), merged["confidenceScores"].items.map { it.number })
+    }
+
+    @Test fun repeatedDetachedGroundingSupportKeepsItsOriginalSource() {
+        val grounding = Grounding()
+        val segment = wireList(value(0), value(0), value(3), value("abc"))
+        val support = wireList(segment, wireList(value(0)), wireList(value(0.9)))
+        fun source(path: String) = wireList(wireList(wireList(value("https://example.com/$path"), value(path))))
+        assertNull(grounding.add(wire(2 to wireList(support))))
+        assertEquals(listOf(0), grounding.add(wire(1 to source("first")))["groundingSupports"][0]["groundingChunkIndices"].items.map { it.integer })
+        val next = grounding.add(wire(1 to source("second"), 2 to wireList(support)))
+        assertTrue(next["groundingSupports"].items.isEmpty())
+        assertEquals(listOf(0), grounding.json()["groundingSupports"][0]["groundingChunkIndices"].items.map { it.integer })
+    }
+
+    @Test fun incrementalGroundingResolvesAllSupportsAgainstCumulativeSourceSlots() {
+        val grounding = Grounding()
+        fun source(path: String) = wireList(wireList(wireList(value("https://example.com/$path"), value(path))))
+        fun support(text: String, vararg indices: Int) = wireList(
+            wireList(value(0), value(0), value(text.length), value(text)),
+            JsonArray(indices.map { requireNotNull(value(it)) }),
+        )
+        grounding.add(wire(1 to source("first")))
+        val delta = grounding.add(wire(1 to source("second"), 2 to wireList(support("both", 0, 1), support("earlier", 0))))
+        assertEquals(listOf(listOf(0, 1), listOf(0)), delta["groundingSupports"].items.map { support ->
+            support["groundingChunkIndices"].items.map { it.integer }
+        })
+        assertEquals(listOf("first", "second"), grounding.json()["groundingChunks"].items.map { it["web"]["title"].text })
+    }
+
+    @Test fun emptyDynamicCatalogUsesDeterministicFallbackAndZeroOutputLimitStaysPositive() {
+        val account = Account(signedIn = true, models = emptyList())
+        val fallback = Catalog.merge(listOf(account))
+        assertTrue(fallback.usesDefaults)
+        assertEquals(setOf(account.id), fallback.entries.first { it.model.name == "gemini-4-neon" }.accountIds)
+        val models = listOf(model("gemini-4-neon"), model("gemini-4-carbon"), model("gemini-3-flash-preview"))
+        assertEquals(models.map { it.name }.sorted(), Catalog.merge(listOf(account.copy(models = models))).models.map { it.name })
+        val zeroLimit = CatalogModel("gemini-4-neon", outputLimit = 0, continuationLimit = 65_536)
+        val continuation = assertNotNull(OutputContinuation.create(zeroLimit, JsonArray(emptyList())))
+        assertEquals(32_768L, continuation.roundLimit)
+    }
+
+    @Test fun tailMetadataAndContinuationAreScopedToSelectedGeneration() = runBlocking {
+        val base = frame("first", 22, usage = Usage(13, 4, 2, 1, 0, 18), generation = 3)
+        val noise = frame("other", 1, generation = 4)
+        val tail = frame(null, null, checkpoint = "checkpoint", generation = 3)
+        val spec = model("gemini-4-carbon", continuationLimit = 1_048_576)
+        val requested = wire(3 to wire(3 to value(100_000)))
+        val continuation = assertNotNull(OutputContinuation.create(spec, requested))
+        val round = OutputRound(continuation, null)
+        val seen = mutableListOf<GenerationChunk>()
+        WireDecoder().consume(batch(base, noise, tail).byteInputStream()) { seen.add(round.process(it)) }
+        assertEquals(listOf("first"), seen.flatMap { it.parts }.map { it["text"].text })
+        assertTrue(seen.none { it.finish != null })
+        assertEquals("checkpoint", round.next())
+        continuation.advance(round.next()!!, round.cumulativeUsage)
+        assertEquals(65_536L, continuation.roundLimit)
+        assertEquals("checkpoint", continuation.request(JsonArray(emptyList())).at(16).text)
+        val next = OutputRound(continuation, round.responseId)
+        val final = next.process(GenerationChunk(finish = "STOP", usage = Usage(900, 3, 800, 2, 1, 906)))
+        assertEquals(13L, final.usage?.input)
+        assertEquals(7L, final.usage?.output)
+        assertEquals(24L, final.usage?.total)
+    }
+
+    @Test fun blockedPromptCanSelectGenerationAndReceiveItsUsage() = runBlocking {
+        val prompt = wire(1 to wire(0 to value(1)), 4 to wire(1 to value(2)))
+        val metadata = wire(2 to wire(0 to value(7)), 4 to wire(1 to value(2)))
+        val seen = mutableListOf<GenerationChunk>()
+        WireDecoder().consume(batch(prompt, metadata).byteInputStream()) { seen.add(it) }
+        assertTrue(seen.first().promptBlocked)
+        assertEquals(7L, seen.last().usage?.input)
+    }
+
+    @Test fun temporaryLimitAndRegionRemainDistinct() {
+        val temporary = UpstreamFailure(429, "You've reached your usage limit for this model (resets in 10 hours, 48 minutes).")
+        assertEquals(UpstreamFailureKind.TEMPORARY_LIMIT, temporary.kind)
+        assertNull(temporary.cooldown("gemini-4-neon"))
+        val region = UpstreamFailure(403, "Region not supported.")
+        assertEquals(UpstreamFailureKind.REGION, region.kind)
+        assertEquals(UpstreamFailureKind.AUTH, UpstreamFailure(403, "The caller does not have permission").kind)
+    }
+
+    @Test fun modelListsUseSameCatalogAndRejectUnsupportedSuffixes() {
+        val account = Account(label = "测试", signedIn = true, models = listOf(model("gemini-4-carbon"), model("gemini-4-neon")))
+        val catalog = Catalog.merge(listOf(account))
+        assertNotNull(catalog.resolve("pg-gemini-4-neon-xhigh"))
+        assertNull(catalog.resolve("pg-gemini-4-neon-nothinking"))
+        assertNull(catalog.resolve("pg-gemini-4-carbon-minimal"))
+        assertNull(catalog.resolve("pg-gemini-4-carbon-nothinking"))
+        val first = catalog.list(ApiProtocol.GEMINI, mapOf("pageSize" to "1"))
+        assertEquals("pg-gemini-4-carbon", first["nextPageToken"].text)
+        assertEquals("models/pg-gemini-4-neon", catalog.list(ApiProtocol.GEMINI, mapOf("pageToken" to first["nextPageToken"].text!!))["models"].at(0)["name"].text)
+        assertEquals("pg-gemini-4-carbon", catalog.list(ApiProtocol.OPENAI, emptyMap())["data"].at(0)["id"].text)
+    }
+
+    @Test fun listModelsParsesThinkingLevelsAndRejectsNoThinkingSuffix() {
+        fun row(id: String, capabilities: List<Int>, thinkingConfig: JsonArray? = null): JsonArray = wire(
+            0 to value("models/$id"),
+            3 to value(id),
+            7 to wireList(value("generateContent")),
+            64 to JsonArray(capabilities.map { requireNotNull(value(it)) }),
+            71 to thinkingConfig,
+        )
+
+        val rows = listOf(
+            // Level-based model with unordered duplicate codes including XHIGH (5).
+            row("gemini-4-neon", listOf(1, 25, 52), wire(5 to value(3), 6 to wireList(value(5), value(3), value(1), value(4), value(2), value(3)))),
+            // Level-based model with subset of levels (even if row[71][3] = 1).
+            row("gemini-3-flash-preview", listOf(1, 25, 52), wire(3 to value(1), 5 to value(2), 6 to wireList(value(1), value(2), value(3)))),
+            // Model without capability 52 (even with capability 35 and row[71][3] = 1) has no thinking variants.
+            row("gemini-2.5-flash", listOf(1, 25, 35), wire(0 to value(0), 1 to value(24_576), 2 to value(0), 3 to value(1))),
+            // Unknown model with capability 52 and empty row[71][6] uses safe fallback levels.
+            row("gemini-5-preview", listOf(1, 25, 52), wire(5 to value(2), 6 to JsonArray(emptyList()))),
+            // Non-thinking model has empty thinkingLevels and variants.
+            row("gemma-3-27b-it", listOf(1), wire(3 to value(1))),
+            // -latest rolling aliases are excluded from ListModels and catalog merge.
+            row("gemini-flash-latest", listOf(1, 25, 52), wire(5 to value(2), 6 to wireList(value(1), value(2), value(3)))),
+        )
+        val parsed = Catalog.parse(")]}'\n" + wireList(JsonArray(rows)).toString()).associateBy { it.name }
+        kotlin.test.assertNull(parsed["gemini-flash-latest"])
+
+        val neon = assertNotNull(parsed["gemini-4-neon"])
+        assertEquals(listOf("MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"), neon.thinkingLevels)
+        assertEquals(listOf("-minimal", "-low", "-medium", "-high", "-xhigh"), neon.supportedThinkingVariants().map { it.first })
+        assertTrue(neon.supportsThinkingVariant("XHIGH"))
+
+        val flash3 = assertNotNull(parsed["gemini-3-flash-preview"])
+        assertEquals(listOf("LOW", "MEDIUM", "HIGH"), flash3.thinkingLevels)
+        assertEquals(listOf("-low", "-medium", "-high"), flash3.supportedThinkingVariants().map { it.first })
+        assertFalse(flash3.supportsThinkingVariant("MINIMAL"))
+
+        val flash25 = assertNotNull(parsed["gemini-2.5-flash"])
+        assertEquals(emptyList(), flash25.thinkingLevels)
+        assertTrue(flash25.supportedThinkingVariants().isEmpty())
+        assertFalse(flash25.supportsThinkingVariant("LOW"))
+
+        val fallback = assertNotNull(parsed["gemini-5-preview"])
+        assertEquals(listOf("LOW", "MEDIUM", "HIGH"), fallback.thinkingLevels)
+
+        val gemma = assertNotNull(parsed["gemma-3-27b-it"])
+        assertEquals(emptyList(), gemma.thinkingLevels)
+        assertTrue(gemma.supportedThinkingVariants().isEmpty())
+
+        val catalog = Catalog.merge(listOf(Account(signedIn = true, models = parsed.values.toList())))
+        assertNotNull(catalog.resolve("pg-gemini-4-neon-xhigh"))
+        assertNull(catalog.resolve("pg-gemini-4-neon-nothinking"))
+        assertNull(catalog.resolve("pg-gemini-3-flash-preview-minimal"))
+        assertNull(catalog.resolve("pg-gemini-3-flash-preview-nothinking"))
+        assertNull(catalog.resolve("pg-gemini-2.5-flash-nothinking"))
+        assertNull(catalog.resolve("pg-gemini-2.5-flash-low"))
+        assertNull(catalog.resolve("pg-gemma-3-27b-it-nothinking"))
+
+        val staleAccount = Account(id = "stale-acc", enabled = true, signedIn = true, tier = AccountTier.FREE, models = listOf(CatalogModel("gemini-pro-latest")))
+        val staleLatestCatalog = Catalog.merge(listOf(staleAccount))
+        assertTrue(staleLatestCatalog.usesDefaults)
+        assertNull(staleLatestCatalog.resolve("pg-gemini-pro-latest"))
+        assertNotNull(staleLatestCatalog.resolve("pg-gemini-3.8-flash"))
+        val staleState = GatewayState(GatewayPreferences(accounts = listOf(staleAccount))) {}
+        assertEquals(listOf("stale-acc"), staleState.candidates(staleLatestCatalog, "gemini-3.8-flash").map { it.id })
+    }
+
+    @Test fun requestConversionUsesRealCatalogThinkingLevelsForUnknownAndRestrictedModels() {
+        val nova = CatalogModel("gemini-5-nova", thinkingLevels = listOf("LOW", "HIGH", "XHIGH"))
+        val restrictedNeon = CatalogModel("gemini-4-neon", thinkingLevels = listOf("LOW", "MEDIUM", "HIGH"))
+        val catalog = Catalog.merge(listOf(Account(signedIn = true, models = listOf(nova, restrictedNeon))))
+
+        assertNull(catalog.resolve("pg-gemini-5-nova-minimal"))
+        assertNull(catalog.resolve("pg-gemini-5-nova-nothinking"))
+        val novaBase = assertNotNull(catalog.resolve("pg-gemini-5-nova"))
+        val novaXHigh = assertNotNull(catalog.resolve("pg-gemini-5-nova-xhigh"))
+        assertEquals("XHIGH", novaXHigh.thinking)
+
+        val request = parseJson("""{"messages":[{"role":"user","content":"test"}],"reasoning_effort":"xhigh"}""") as JsonObject
+        val novaGemini = RequestConversion.gemini(ApiProtocol.OPENAI, request, novaBase, ThoughtSignatures())
+        assertEquals("XHIGH", novaGemini["generationConfig"]["thinkingConfig"]["thinkingLevel"].text)
+        assertEquals(6, WireEncoder.encode(novaGemini, novaBase.model.name).at(3).at(16).at(3).integer)
+
+        assertNull(catalog.resolve("pg-gemini-4-neon-xhigh"))
+        assertNull(catalog.resolve("pg-gemini-4-neon-minimal"))
+        val neonBase = assertNotNull(catalog.resolve("pg-gemini-4-neon"))
+        val neonGemini = RequestConversion.gemini(ApiProtocol.OPENAI, request, neonBase, ThoughtSignatures())
+        assertEquals("HIGH", neonGemini["generationConfig"]["thinkingConfig"]["thinkingLevel"].text)
+    }
+
+    @Test fun cookieImportKeepsScopeAndFiltersExpiredValues() {
+        val cookies = CookieImport.parse("""{"cookies":[
+            {"name":"SAPISID","value":"fixture-live","domain":".google.com","httpOnly":true,"expires":-1},
+            {"name":"SID","value":"expired","domain":".google.com","expires":0},
+            {"name":"HSID","value":"unrelated","domain":".notgoogle.com"},
+            {"name":"SSID","value":"","domain":".google.com"}
+        ]}""", 1000)
+        assertEquals(listOf("SAPISID"), cookies.map { it.name })
+        assertContains(cookies.single().setCookieHeader(), "HttpOnly")
+        assertContains(cookies.single().setCookieHeader(), "Domain=.google.com")
+        assertFailsWith<IllegalArgumentException> { CookieImport.parse("SID=expired") }
+    }
+
+    @Test fun secretRedactionCoversRepeatedCredentialsAndJsonHeaders() {
+        val input = "SAPISID=fixtureA; SID=fixtureB; SID=fixtureC\n{\"authorization\":\"Bearer fixtureD\"} https://example.com?key=fixtureE"
+        val output = DiagnosticRedaction.sanitize(input)
+        assertFalse("fixture" in output)
+        assertEquals(5, Regex("<redacted>").findAll(output).count())
+    }
+
+    @Test fun quotaDayUsesPacificDaylightSavingsAndLocalTwentyFourHourTime() {
+        val berlin = ZoneId.of("Europe/Berlin")
+        assertEquals("今日 09:00", QuotaDay.localRefresh(Instant.parse("2026-07-02T04:00:00Z"), berlin))
+        assertEquals("今日 09:00", QuotaDay.localRefresh(Instant.parse("2026-11-20T04:00:00Z"), berlin))
+        assertEquals("今日 15:00", QuotaDay.localRefresh(Instant.parse("2026-07-02T04:00:00Z"), ZoneId.of("Asia/Shanghai")))
+        assertEquals("今日 16:00", QuotaDay.localRefresh(Instant.parse("2026-11-20T04:00:00Z"), ZoneId.of("Asia/Shanghai")))
+        val pitcairn = ZoneId.of("Pacific/Pitcairn")
+        assertEquals("后日 00:00", QuotaDay.localRefresh(Instant.parse("2026-11-01T07:30:00Z"), pitcairn))
+        assertEquals("明日 00:00", QuotaDay.localRefresh(Instant.parse("2026-11-01T08:00:00Z"), pitcairn))
+    }
+
+    @Test fun benefitTierDecodingTreatsOmittedDefaultEnumAndLegacyTierZeroAsFree() {
+        assertEquals(AccountTier.FREE, AccountTier.parseBenefitTier("[]"))
+        assertEquals(AccountTier.FREE, AccountTier.parseBenefitTier("[null]"))
+        assertEquals(AccountTier.FREE, AccountTier.parseBenefitTier(")]}'\n[]"))
+        assertEquals(AccountTier.FREE, AccountTier.parseBenefitTier("[0]"))
+        assertEquals(AccountTier.PRO, AccountTier.parseBenefitTier("[1]"))
+        assertEquals(AccountTier.ULTRA, AccountTier.parseBenefitTier("[2]"))
+        assertEquals(AccountTier.FREE, AccountTier.parseBenefitTier("[3]"))
+        assertEquals(AccountTier.FREE, AccountTier.fromHeader("TIER0"))
+        assertEquals(AccountTier.PRO, AccountTier.fromHeader("TIER1"))
+        assertEquals(AccountTier.ULTRA, AccountTier.fromHeader("TIER2"))
+        assertEquals(AccountTier.UNKNOWN, AccountTier.parseBenefitTier("[99]"))
+        assertEquals(AccountTier.UNKNOWN, AccountTier.parseBenefitTier("{}"))
+        assertEquals(AccountTier.UNKNOWN, AccountTier.parseBenefitTier(""))
+        val migrated = gatewayJson.decodeFromString<Account>("""{"signedIn":true,"tier":"PLUS"}""")
+        assertEquals(AccountTier.FREE, migrated.tier)
+    }
+
+    @Test fun dailyTokenLimitWithoutExplicitNumberParsesBothZeroAndOneBasedSlots() {
+        val sampleZeroBased = """[,[8,"You exceeded your current quota.\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_tokens_per_model_per_user, model: gemini-3.1-flash-lite, description: Generate content tokens per user per day limit exceeded.\nPlease retry in 11h54m46s.",[["type.googleapis.com/google.internal.alkali.applications.makersuite.v1.GeminiApiErrorDetails",[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[[[null,"Generate content tokens per user per day limit exceeded.",null,"generativelanguage.googleapis.com/generate_content_tokens_per_model_per_user","GenerateContentTokensPerProjectPerUserPerModelPerDay",[["model","gemini-3.1-flash-lite"],["location","global"]]]]],null,null,null,["1796198400"]]]]]]"""
+        val failure0 = UpstreamFailure(429, sampleZeroBased)
+        assertEquals(UpstreamFailureKind.DAILY_LIMIT, failure0.kind)
+        val cd0 = failure0.cooldown("gemini-3.1-flash-lite", now = 1_796_155_500_000L)!!
+        assertEquals(1_796_198_400_000L, cd0.until)
+        assertEquals("日 token 额度已用尽", cd0.reason)
+
+        val sampleOneBased = """[,[8,"Quota exceeded",[["type.googleapis.com/google.internal.alkali.applications.makersuite.v1.GeminiApiErrorDetails",[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[[[null,"Generate content tokens per user per day limit exceeded.",null,"generativelanguage.googleapis.com/generate_content_tokens_per_model_per_user",null,[["model","gemini-3.1-flash-lite"],["location","global"]]]]],null,null,null,["1796198400"]]]]]]"""
+        val failure1 = UpstreamFailure(429, sampleOneBased)
+        assertEquals(UpstreamFailureKind.DAILY_LIMIT, failure1.kind)
+        val cd1 = failure1.cooldown("gemini-3.1-flash-lite", now = 1_796_155_500_000L)!!
+        assertEquals(1_796_198_400_000L, cd1.until)
+        assertEquals("日 token 额度已用尽", cd1.reason)
+
+        val structuredMinute = """[,[8,"Requests per minute limit exceeded.",[["type.googleapis.com/google.internal.alkali.applications.makersuite.v1.GeminiApiErrorDetails",[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[[[null,"Requests per minute limit exceeded.",null,"generativelanguage.googleapis.com/generate_requests_per_model_per_user","GenerateRequestsPerProjectPerUserPerModelPerMinute",[["model","gemini-3.1-flash-lite"]],"15"]]]]]]]]"""
+        val minuteFailure = UpstreamFailure(429, structuredMinute)
+        assertEquals(UpstreamFailureKind.TEMPORARY_LIMIT, minuteFailure.kind)
+        assertEquals(null, minuteFailure.cooldown("gemini-3.1-flash-lite"))
+
+        val dualCarbonOnly = """[,[8,"Quota exceeded",[["type.googleapis.com/google.internal.alkali.applications.makersuite.v1.GeminiApiErrorDetails",[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[[[null,"Per day limit exceeded.",null,null,"GenerateRequestsPerProjectPerUserPerModelPerDay",[["model","gemini-4-carbon"]]],[null,"Per day limit exceeded.",null,null,"GenerateContentTokensPerProjectPerUserPerModelPerDay",[["model","gemini-4-carbon"]]]]],null,null,null,["1796198400"]]]]]]"""
+        val dualFailure = UpstreamFailure(429, dualCarbonOnly)
+        assertFalse(dualFailure.hitsDailyRequestLimit("gemini-4-neon"))
+        assertFalse(dualFailure.hitsDailyTokenLimit("gemini-4-neon"))
+        assertTrue(dualFailure.hitsDailyRequestLimit("gemini-4-carbon"))
+        assertTrue(dualFailure.hitsDailyTokenLimit("gemini-4-carbon"))
+        val dualCd = dualFailure.cooldown("gemini-4-carbon", now = 1_796_155_500_000L)!!
+        assertTrue("日请求" in dualCd.reason && "日 token" in dualCd.reason)
+
+        // Missing model falls back to 60s generic cooldown instead of 6h lock; missing reset time uses 60s cooldown WITH confirmed daily reason
+        val nowMs = 1_796_155_500_000L
+        val missingModelSample = """[,[8,"Quota exceeded",[["type.googleapis.com/google.internal.alkali.applications.makersuite.v1.GeminiApiErrorDetails",[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[[[null,"Per day limit exceeded.",null,null,"GenerateRequestsPerProjectPerUserPerModelPerDay",[]]]],null,null,null,["1796177100"]]]]]]"""
+        val noModelCd = UpstreamFailure(429, missingModelSample).cooldown("gemini-4-neon", now = nowMs)!!
+        assertEquals(nowMs + 60_000L, noModelCd.until)
+        assertFalse("日请求" in noModelCd.reason)
+
+        val missingResetSample = """[,[8,"Quota exceeded",[["type.googleapis.com/google.internal.alkali.applications.makersuite.v1.GeminiApiErrorDetails",[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[[[null,"Per day limit exceeded.",null,null,"GenerateRequestsPerProjectPerUserPerModelPerDay",[["model","gemini-4-neon"]]]]]]]]]]"""
+        val noResetCd = UpstreamFailure(429, missingResetSample).cooldown("gemini-4-neon", now = nowMs)!!
+        assertEquals(nowMs + 60_000L, noResetCd.until)
+        assertTrue("日请求" in noResetCd.reason)
+
+        val transientRouting404 = UpstreamFailure(
+            404,
+            """{"error":{"code":404,"message":"Ambiguous request for service '' and method '/GenerativeService.StreamGenerateContentPerUserQuota'.  Please use fully qualified (unique) service and method names to call this method.","status":"NOT_FOUND"}}""",
+        )
+        assertEquals(UpstreamFailureKind.HIGH_DEMAND, transientRouting404.kind)
+        assertEquals(null, transientRouting404.cooldown("gemma-4-26b-a4b-it", now = nowMs))
+        val realModel404 = UpstreamFailure(404, """{"error":{"code":404,"message":"models/gemini-2.5-flash is not found.","status":"NOT_FOUND"}}""")
+        assertEquals(UpstreamFailureKind.OTHER, realModel404.kind)
+    }
+
+    @Test fun contentDigestMatchesOfficialPartSelection() {
+        assertEquals(shaHex("SHA-256", ""), WireEncoder.contentDigest(JsonArray(emptyList())))
+        val body = parseJson(
+            """{"contents":[
+                {"role":"user","parts":[
+                    {"text":"hello"},
+                    {"inlineData":{"mimeType":"image/png","data":"AQID"}},
+                    {"fileData":{"mimeType":"drive-doc-id","fileUri":"https://example.invalid/doc"}}
+                ]},
+                {"role":"model","parts":[
+                    {"executableCode":{"language":"PYTHON","code":"print(1)"}},
+                    {"codeExecutionResult":{"outcome":"OUTCOME_OK","output":"1"}},
+                    {"functionCall":{"name":"ping","args":{}}},
+                    {"text":"done"}
+                ]}
+            ]}""",
+        ) as JsonObject
+        val wire = WireEncoder.encode(body, "gemini-4-neon")
+        assertEquals(shaHex("SHA-256", "hello AQID drive-doc-id    done"), WireEncoder.contentDigest(wire))
+    }
+
+    private fun model(name: String, continuationLimit: Long? = null) = CatalogModel(name, outputLimit = 32_768, continuationLimit = continuationLimit)
+}
+
+internal fun frame(text: String?, finish: Int?, usage: Usage? = null, checkpoint: String? = null, generation: Int = 1): JsonArray {
+    val content = text?.let { wireList(wireList(wire(1 to value(it))), value("model")) }
+    return wire(0 to wireList(wire(0 to content, 1 to value(finish), 8 to value(checkpoint))),
+        2 to usage?.let { wire(0 to value(it.input), 1 to value(it.output), 2 to value(it.total), 3 to value(it.cached), 7 to value(it.tools), 9 to value(it.thoughts)) },
+        4 to wire(1 to value(generation)), 7 to value("fixture-response"))
+}
+
+internal fun batch(vararg frames: JsonArray) = ")]}'\n" + wireList(JsonArray(frames.toList())).toString()

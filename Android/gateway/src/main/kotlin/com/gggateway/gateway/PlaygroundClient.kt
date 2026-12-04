@@ -1,0 +1,426 @@
+package com.gggateway.gateway
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.CookieJar
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import java.io.IOException
+import java.io.InputStream
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resumeWithException
+import kotlin.math.ceil
+
+class PlaygroundClient(
+    private val state: GatewayState,
+    private val signer: AccountSigner,
+    private val logs: RuntimeLogStore,
+    private val captures: RawTrafficStore,
+    private val rpcBase: String = Playground.RPC,
+    private val onRegionPaused: (suspend (String) -> Unit)? = null,
+) {
+    private val http = OkHttpClient.Builder().cookieJar(CookieJar.NO_COOKIES).followRedirects(false)
+        .followSslRedirects(false).retryOnConnectionFailure(false).connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(1_800, TimeUnit.SECONDS).callTimeout(1_800, TimeUnit.SECONDS).build()
+    private val metadataClient = http.newBuilder().callTimeout(12, TimeUnit.SECONDS).build()
+    private class ActiveCall(val accountId: String) {
+        @Volatile var accountCancelled = false
+    }
+
+    private class AccountUnavailable : Exception()
+
+    private val active = ConcurrentHashMap<Call, ActiveCall>()
+    @Volatile var enabled = false
+        private set
+
+    fun enable() { enabled = true }
+    fun stop() {
+        enabled = false
+        active.keys.forEach(Call::cancel)
+    }
+
+    fun cancelAllForRegion() {
+        active.keys.forEach(Call::cancel)
+    }
+
+    fun cancelAccount(account: String) {
+        active.forEach { (call, request) ->
+            if (request.accountId == account) {
+                request.accountCancelled = true
+                call.cancel()
+            }
+        }
+    }
+
+    internal fun catalog(): Catalog = Catalog.merge(state.snapshot.accounts.filter(signer::supportsAccount))
+
+    suspend fun refreshAll() = coroutineScope {
+        val semaphore = Semaphore(4)
+        state.snapshot.accounts.filter { it.enabled && it.signedIn && signer.supportsAccount(it) && !signer.isEditing(it.id) }.map { account ->
+            async { semaphore.withPermit { refresh(account.id) } }
+        }.awaitAll()
+    }
+
+    suspend fun refresh(id: String): Boolean {
+        if (!enabled || state.snapshot.regionPause != null) return false
+        val account = state.account(id)?.takeIf { it.signedIn && it.enabled && signer.supportsAccount(it) && !signer.isEditing(id) } ?: return false
+        try {
+            val session = signer.material(account)
+            val tier = try {
+                val result = control(account, session, "GetAiStudioBenefitTier")
+                AccountTier.parseBenefitTier(result)
+            } catch (error: UpstreamFailure) {
+                if (error.kind == UpstreamFailureKind.VERIFICATION) throw error
+                AccountTier.UNKNOWN
+            } catch (error: Exception) {
+                if (error is CancellationException || error is RegionPaused) throw error
+                AccountTier.UNKNOWN
+            }
+            if (tier != AccountTier.UNKNOWN) state.updateAccount(id, account.revision) {
+                if (it.enabled && !signer.isEditing(id)) it.copy(tier = tier) else it
+            }
+            val models = Catalog.parse(control(account, session, "ListModels"))
+            state.updateAccount(id, account.revision) { if (it.enabled && !signer.isEditing(id)) it.copy(models = models) else it }
+            logs.log("Upstream", "[${account.label}] 已载入 ${models.size} 个文本模型")
+            return true
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            if (error is AccountUnavailable || error is RegionPaused || currentAccount(account) == null) return false
+            if (error is UpstreamFailure && error.kind == UpstreamFailureKind.VERIFICATION) {
+                state.updateAccount(id, account.revision) {
+                    if (it.enabled && !signer.isEditing(id)) it.copy(verification = error.message) else it
+                }
+            }
+            logs.log("Upstream", "[${account.label}] 模型目录加载失败：${error.message}", LogLevel.WARN)
+            return false
+        }
+    }
+
+    private suspend fun control(account: Account, session: SessionMaterial, method: String): String {
+        val started = System.nanoTime()
+        return exchange(account, session, method, "[]", metadataClient) { call, response ->
+            val raw = response.body?.byteStream()?.use { readBounded(it, 8 * 1024 * 1024) }.orEmpty()
+            val durationMs = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(0L)
+            if (state.snapshot.config.saveCaptures) captures.save(CapturedTraffic(CaptureSummary(
+                id = UUID.randomUUID().toString(), category = CaptureCategory.CONTROL, method = "POST",
+                clientPath = "/\$rpc/MakerSuiteService/$method", protocolKind = ApiProtocol.DEBUG.label,
+                model = method, accountLabel = account.label, httpStatus = response.code, durationMs = durationMs),
+                clientRequestBody = "[]", upstreamRawResponse = raw, clientRawResponse = raw))
+            requireSuccess(call, response, raw)
+            acceptCookies(account, method, response)
+            raw
+        }
+    }
+
+    internal suspend fun generate(
+        spec: ModelSpec, wire: JsonArray, catalog: Catalog, trace: InvocationTrace, capture: RequestCapture?,
+        emit: suspend (GenerationChunk) -> Unit,
+    ) {
+        ensureEnabled()
+        trace.enableQuotaTracking()
+        val settings = state.snapshot.config
+        val model = spec.model.name
+        val unsupported = state.snapshot.accounts.filterNot(signer::supportsAccount).mapTo(HashSet()) { it.id }
+        val candidates = state.candidates(catalog, model, excluding = { it in unsupported || signer.isEditing(it) })
+        val catalogEntry = catalog.entries.firstOrNull { it.model.name == model }
+        fun eligible(account: Account): Boolean = currentAccount(account)?.let {
+            it.available && it.cooldown(model) == null && catalogEntry.accepts(it, catalog.usesDefaults)
+        } == true
+        if (candidates.isEmpty()) throw unavailable(catalog, catalogEntry, model)
+        val digest = WireEncoder.contentDigest(wire)
+        val promptSample = WireEncoder.promptSample(wire)
+        var last: GatewayFailure? = null
+        var retries = if (settings.autoRetry) settings.retryCount else 0
+        for (candidate in candidates) {
+            val account = candidate.takeIf(::eligible) ?: continue
+            trace.select(account, settings.routing)
+            var refreshed = false
+            var reload = false
+            var attempt = 0
+            while (true) {
+                ensureEnabled()
+                if (!eligible(account)) break
+                var produced = false
+                attempt++
+                try {
+                    val begin = System.nanoTime()
+                    val signed = signer.sign(account, digest, reload, promptSample)
+                    trace.signed((System.nanoTime() - begin) / 1_000_000L)
+                    val continuation = OutputContinuation.create(spec.model, wire)
+                    var responseId: String? = null
+                    var earlyUsage: Usage? = null
+                    do {
+                        ensureEnabled()
+                        if (!eligible(account)) throw AccountUnavailable()
+                        val request = (continuation?.request(wire) ?: wire).toMutableList()
+                        request.setSlot(WireEncoder.PROOF, JsonPrimitive(signed.proof))
+                        if (continuation != null && continuation.number > 1) trace.continued(continuation.number, continuation.roundLimit)
+                        val raw = capture?.let { CaptureBuffer() }
+                        val round = OutputRound(continuation, responseId)
+                        try {
+                            val material = if (continuation?.number?.let { it > 1 } == true) signer.material(account) else signed.session
+                            val body = JsonArray(request)
+                            logs.log(
+                                "Upstream",
+                                "发起第 $attempt 次上游请求 account=[${account.label}] model=$model proofLen=${signed.proof.length} sampleLen=${promptSample.length}",
+                                LogLevel.DEBUG,
+                            )
+                            exchange(account, material, "GenerateContent", body.toString(), http, { eligible(account) }) { call, response ->
+                                if (!response.isSuccessful) {
+                                    val error = response.body?.byteStream()?.use { readBounded(it, 1024 * 1024) }.orEmpty()
+                                    raw?.append(error)
+                                    requireSuccess(call, response, error)
+                                }
+                                if ((continuation?.number ?: 1) == 1) {
+                                    val liveAcc = state.account(account.id) ?: account
+                                    trace.recordUpstreamCallAccepted(account.id, model, liveAcc.label, liveAcc.tier)
+                                }
+                                acceptCookies(account, "GenerateContent", response)
+                                val tier = AccountTier.fromHeader(response.header("x-google-ai-studio-user-tier"))
+                                if (tier != AccountTier.UNKNOWN) state.updateAccount(account.id, account.revision) {
+                                    if (it.enabled && !signer.isEditing(account.id)) it.copy(tier = tier) else it
+                                }
+                                val stream = response.body?.byteStream() ?: throw GatewayFailure(502, "上游响应为空。")
+                                // Drain the round before deciding whether a later frame supplied a continuation checkpoint.
+                                WireDecoder().consume(raw?.wrap(stream) ?: stream) { original ->
+                                    ensureCallActive(call, account)
+                                    val chunk = round.process(original)
+                                    val hasGrounding = chunk.grounding?.items?.any { it.items.any { field -> field.present != null } } == true
+                                    if (!produced && !chunk.hasOutput && !hasGrounding) {
+                                        chunk.usage?.let { earlyUsage = earlyUsage?.merge(it) ?: it }
+                                    } else {
+                                        val outgoing = chunk.copy(usage = chunk.usage ?: earlyUsage)
+                                        earlyUsage = null
+                                        if (outgoing.hasOutput || hasGrounding) produced = true
+                                        trace.observe(outgoing)
+                                        capture?.upstreamChunk(outgoing.gemini())
+                                        emit(outgoing)
+                                    }
+                                }
+                            }
+                        } finally {
+                            if (raw != null) capture.round(continuation?.number ?: 1, JsonArray(request), raw)
+                        }
+                        responseId = round.responseId
+                        val next = round.next()
+                        if (next == null) {
+                            round.lengthFinish()?.let { tail ->
+                                produced = true
+                                val terminal = tail.copy(usage = tail.usage ?: earlyUsage)
+                                trace.observe(terminal)
+                                emit(terminal)
+                            }
+                            break
+                        }
+                        continuation?.advance(next, round.cumulativeUsage)
+                    } while (true)
+                    currentCoroutineContext().ensureActive()
+                    ensureEnabled()
+                    if (currentAccount(account) == null) throw AccountUnavailable()
+                    state.updateAccount(account.id, account.revision, persist = false) {
+                        if (it.enabled && !signer.isEditing(account.id)) it.copy(successes = saturatingIncrement(it.successes)) else it
+                    }
+                    return
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    if (error is ClientDisconnected || error is RegionPaused) throw error
+                    ensureEnabled()
+                    if (error is AccountUnavailable || currentAccount(account) == null) {
+                        if (produced) throw GatewayFailure(503, "账号状态已变更，本次调用已停止。")
+                        break
+                    }
+                    val failure = error as? GatewayFailure ?: GatewayFailure(502, "上游连接失败：${error.message ?: error.javaClass.simpleName}")
+                    last = failure
+                    logs.log("Upstream", "[${account.label}] HTTP ${failure.status} ${failure.message}", LogLevel.WARN)
+                    val isTransient404 = failure is UpstreamFailure && failure.status == 404 && failure.kind == UpstreamFailureKind.HIGH_DEMAND
+                    if (failure.status == 400 || (failure.status == 404 && !isTransient404)) throw failure
+                    val authenticationFailure = failure.status == 401 || failure is AuthRequiredFailure ||
+                        (failure is UpstreamFailure && failure.kind == UpstreamFailureKind.AUTH)
+                    if (!produced && !refreshed && authenticationFailure) {
+                        refreshed = true
+                        reload = true
+                        trace.retry("刷新登录态")
+                        continue
+                    }
+                    if (!produced && retries > 0 && failure is UpstreamFailure && failure.kind in setOf(UpstreamFailureKind.TEMPORARY_LIMIT, UpstreamFailureKind.HIGH_DEMAND)) {
+                        delay(settings.retryIntervalMs.toLong())
+                        if (!eligible(account)) break
+                        retries--
+                        reload = false
+                        trace.retry("HTTP ${failure.status}")
+                        continue
+                    }
+                    if (failure is UpstreamFailure && failure.kind == UpstreamFailureKind.DAILY_LIMIT) {
+                        val liveAcc = state.account(account.id) ?: account
+                        trace.recordDailyQuotaHit(
+                            accountId = account.id,
+                            upstreamModel = model,
+                            hitRequests = failure.hitsDailyRequestLimit(model),
+                            hitTokens = failure.hitsDailyTokenLimit(model),
+                            accountLabel = liveAcc.label,
+                            tier = liveAcc.tier,
+                        )
+                    }
+                    val newCooldown = (failure as? UpstreamFailure)?.cooldown(model)
+                    val newVerification = when {
+                        failure is VerificationRequiredFailure -> failure.message
+                        failure is UpstreamFailure && failure.kind == UpstreamFailureKind.VERIFICATION -> failure.message
+                        else -> null
+                    }
+                    val marksLoginRequired = authenticationFailure && refreshed
+                    val durableStateChanged = marksLoginRequired || newVerification != null || newCooldown != null
+                    state.updateAccount(account.id, account.revision, persist = durableStateChanged) { current ->
+                        if (!current.enabled || signer.isEditing(account.id)) return@updateAccount current
+                        var result = current.copy(failures = saturatingIncrement(current.failures))
+                        if (marksLoginRequired) result = result.copy(loginRequired = true)
+                        if (newVerification != null) result = result.copy(verification = newVerification)
+                        if (newCooldown != null) result = result.copy(cooldowns = result.cooldowns + (model to newCooldown))
+                        result
+                    }
+                    if (produced) throw failure
+                    break
+                }
+            }
+        }
+        ensureEnabled()
+        throw last ?: unavailable(catalog, catalogEntry, model)
+    }
+
+    private fun unavailable(catalog: Catalog, entry: CatalogEntry?, model: String): GatewayFailure {
+        val configured = state.snapshot.accounts.filter { it.enabled && it.signedIn }
+        val accounts = configured.filter(signer::supportsAccount)
+        if (accounts.isEmpty() && configured.isNotEmpty()) {
+            return GatewayFailure(503, "当前系统 WebView 无法读取已保存账号的登录状态，请重新登录或导入 Cookie。")
+        }
+        val relevant = accounts.filter { entry.accepts(it, catalog.usesDefaults) }
+        val usable = relevant.filterNot { signer.isEditing(it.id) }
+        val retryAt = usable.filter { it.available }.mapNotNull { it.cooldown(model)?.until }.minOrNull()
+        if (retryAt != null) return GatewayFailure(429, "账号暂时受限，请稍后重试。", retryAfter = ceil((retryAt - System.currentTimeMillis()) / 1000.0).toLong().coerceAtLeast(1))
+        val required = entry?.model?.minimumTier.takeIf { relevant.isEmpty() && accounts.isNotEmpty() }
+        if (required == AccountTier.UNKNOWN) return GatewayFailure(403, "暂时无法识别此模型的账号等级要求。")
+        if (required != null) return GatewayFailure(403, "此模型需要 ${required.label} 账号。")
+        val verification = usable.firstNotNullOfOrNull { it.verification }
+        if (verification != null) return GatewayFailure(403, verification)
+        if (usable.any { it.loginRequired }) return GatewayFailure(401, "认证失败，请重新登录 Google 账号。")
+        if (accounts.isNotEmpty()) return GatewayFailure(503, "此模型暂无可用账号。")
+        return GatewayFailure(401, "请先添加并登录 Google 账号。")
+    }
+
+    private suspend fun acceptCookies(account: Account, endpoint: String, response: Response) {
+        val headers = response.headers.values("Set-Cookie")
+        if (headers.isNotEmpty() && currentAccount(account) != null) signer.acceptCookies(account, "$rpcBase/$endpoint", headers)
+    }
+
+    private suspend fun requireSuccess(call: Call, response: Response, body: String) {
+        if (response.isSuccessful) return
+        val failure = UpstreamFailure(response.code, body)
+        if (failure.kind == UpstreamFailureKind.REGION) {
+            val message = Playground.REGION_PAUSE_NOTICE
+            state.update { it.copy(regionPause = message) }
+            active.keys.filterNot { it == call }.forEach(Call::cancel)
+            onRegionPaused?.invoke(message)
+            logs.log("Upstream", message, LogLevel.ERROR)
+            throw RegionPaused(message)
+        }
+        throw failure
+    }
+
+    private fun ensureEnabled() {
+        if (!enabled) throw GatewayFailure(503, "本地服务已停止。")
+        state.snapshot.regionPause?.let { throw RegionPaused(it) }
+    }
+
+    private fun currentAccount(account: Account): Account? = state.account(account.id)?.takeIf {
+        it.revision == account.revision && it.enabled && it.signedIn && signer.supportsAccount(it) && !signer.isEditing(account.id)
+    }
+
+    private fun ensureCallActive(call: Call, account: Account) {
+        ensureEnabled()
+        if (active[call]?.accountCancelled == true || currentAccount(account) == null) throw AccountUnavailable()
+    }
+
+    private fun saturatingIncrement(value: Int): Int = if (value < Int.MAX_VALUE) value + 1 else Int.MAX_VALUE
+
+    private suspend fun <T> exchange(account: Account, session: SessionMaterial, endpoint: String, wire: String,
+        client: OkHttpClient, canUse: () -> Boolean = { true }, process: suspend (Call, Response) -> T): T = coroutineScope {
+        ensureEnabled()
+        if (currentAccount(account) == null || !canUse()) throw AccountUnavailable()
+        val request = Request.Builder().url("$rpcBase/$endpoint")
+            .post(wire.toRequestBody("application/json+protobuf".toMediaType())).apply {
+                session.headers().forEach { (key, value) -> header(key, value) }
+            }.build()
+        val call = client.newCall(request)
+        val activeCall = ActiveCall(account.id)
+        active[call] = activeCall
+        val watcher = launch(start = CoroutineStart.UNDISPATCHED) { try { awaitCancellation() } finally { call.cancel() } }
+        try {
+            ensureCallActive(call, account)
+            if (!canUse()) throw AccountUnavailable()
+            val response = await(call)
+            withContext(Dispatchers.IO) {
+                response.use {
+                    ensureCallActive(call, account)
+                    process(call, it).also { ensureCallActive(call, account) }
+                }
+            }
+        } catch (error: Exception) {
+            if (error !is CancellationException && activeCall.accountCancelled) throw AccountUnavailable()
+            throw error
+        } finally {
+            call.cancel()
+            watcher.cancel()
+            active.remove(call)
+        }
+    }
+
+    private suspend fun await(call: Call): Response = suspendCancellableCoroutine { continuation ->
+        continuation.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) { continuation.resumeWithException(e) }
+            override fun onResponse(call: Call, response: Response) {
+                continuation.resume(response) { _, value, _ -> value.close() }
+            }
+        })
+    }
+}
+
+internal fun readBounded(source: InputStream, cap: Int): String {
+    val buffer = CaptureBuffer(cap)
+    val bytes = ByteArray(32 * 1024)
+    while (buffer.size < cap) {
+        val count = source.read(bytes, 0, minOf(bytes.size, cap - buffer.size))
+        if (count < 0) return buffer.text()
+        buffer.append(bytes, length = count)
+    }
+    val extra = source.read()
+    if (extra >= 0) buffer.append(byteArrayOf(extra.toByte()))
+    return buffer.text()
+}
+
+internal class ClientDisconnected(cause: Throwable) : IOException("Client disconnected", cause)

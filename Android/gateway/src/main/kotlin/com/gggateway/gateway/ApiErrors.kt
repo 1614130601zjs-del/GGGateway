@@ -1,0 +1,187 @@
+package com.gggateway.gateway
+
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import java.util.Locale
+
+open class GatewayFailure(val status: Int, message: String, val rpcStatus: String? = null, val retryAfter: Long? = null) : Exception(message)
+
+class RegionPaused(message: String) : GatewayFailure(403, message, "PERMISSION_DENIED")
+
+class VerificationRequiredFailure(message: String) : GatewayFailure(403, message, "PERMISSION_DENIED")
+
+class AuthRequiredFailure(message: String) : GatewayFailure(401, message, "UNAUTHENTICATED")
+
+internal enum class UpstreamFailureKind { AUTH, VERIFICATION, REGION, HIGH_DEMAND, TEMPORARY_LIMIT, DAILY_LIMIT, OTHER }
+
+internal class UpstreamFailure(status: Int, body: String) : GatewayFailure(status, message(body, status), rpcName(body)) {
+    private val metadata = parse(body)
+    private val details = metadata.second?.get(2)?.items ?: metadata.first?.get("details").items
+    private val normalized = message.orEmpty().trim().replace(Regex("\\s+"), " ").lowercase(Locale.ROOT)
+    private val sentence = normalized.trimEnd('.')
+    private val quotas = if (status == 429) parseQuotas() else emptyList()
+
+    val kind = when {
+        status in setOf(400, 403) && sentence in setOf("region not supported", "user location is not supported for the api use") -> UpstreamFailureKind.REGION
+        status == 403 && normalized.startsWith("your account must be verified before it can continue using the gemini api") -> UpstreamFailureKind.VERIFICATION
+        status == 401 || status == 403 && sentence == "the caller does not have permission" -> UpstreamFailureKind.AUTH
+        (status == 503 && normalized.startsWith("this model is currently experiencing high demand")) ||
+            (status == 404 && normalized.startsWith("ambiguous request for service")) -> UpstreamFailureKind.HIGH_DEMAND
+        quotas.isNotEmpty() -> UpstreamFailureKind.DAILY_LIMIT
+        status == 429 && (listOf("per minute", "reached your usage limit for this model", "resets in ").any { it in normalized } ||
+            hasRateLimitDetail()) -> UpstreamFailureKind.TEMPORARY_LIMIT
+        else -> UpstreamFailureKind.OTHER
+    }
+
+    private fun matchingQuotas(model: String): List<Quota> {
+        val canonical = Catalog.canonicalUpstreamModel(model)
+        return quotas.filter { !it.model.isNullOrBlank() && Catalog.canonicalUpstreamModel(it.model) == canonical }
+    }
+
+    fun hitsDailyRequestLimit(model: String): Boolean =
+        matchingQuotas(model).any { "日请求" in it.reason }
+
+    fun hitsDailyTokenLimit(model: String): Boolean =
+        matchingQuotas(model).any { "日 token" in it.reason.lowercase(Locale.ROOT) }
+
+    fun cooldown(model: String, now: Long = System.currentTimeMillis()): Cooldown? = when {
+        status == 429 && kind != UpstreamFailureKind.TEMPORARY_LIMIT -> {
+            val matching = matchingQuotas(model)
+            if (matching.isNotEmpty()) {
+                val combinedReason = matching.map { it.reason }.distinct().joinToString(" · ")
+                val validResets = matching.filter { it.until in (now + 1)..(now + 172_800_000) }
+                val until = if (validResets.isNotEmpty()) validResets.maxOf { it.until } else now + 60_000
+                Cooldown(until, combinedReason)
+            } else {
+                Cooldown(now + 60_000, "配额或速率受限 (HTTP 429)")
+            }
+        }
+        status in 500..599 && kind != UpstreamFailureKind.HIGH_DEMAND -> Cooldown(now + 15_000, "上游服务异常 (HTTP $status)")
+        else -> null
+    }
+
+    private data class Quota(val model: String?, val until: Long, val reason: String)
+
+    private fun hasRateLimitDetail(): Boolean {
+        val geminiDetailType = "type.googleapis.com/google.internal.alkali.applications.makersuite.v1.GeminiApiErrorDetails"
+        for (detail in details) {
+            if (detail[1][0].text == "RATE_LIMIT_EXCEEDED" || detail["reason"].text == "RATE_LIMIT_EXCEEDED") return true
+            if (detail[0].text == geminiDetailType) {
+                val slots = detail[1].items
+                for (idx in listOf(28, 29)) {
+                    val arr = slots.getOrNull(idx)?.get(0)?.items.orEmpty()
+                    if (arr.any { v ->
+                            v[4].text?.lowercase(Locale.ROOT)?.contains("perminute") == true ||
+                                v[1].text?.lowercase(Locale.ROOT)?.contains("per minute") == true
+                        }) return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun parseQuotas(): List<Quota> {
+        val detailType = "type.googleapis.com/google.internal.alkali.applications.makersuite.v1.GeminiApiErrorDetails"
+        val slots = details.firstOrNull { it[0].text == detailType }?.get(1)?.items.orEmpty()
+        if (slots.isEmpty()) return emptyList()
+
+        fun violationTitle(violation: JsonElement): String? {
+            val quotaId = violation[4].text?.trim().orEmpty()
+            if (quotaId.isNotEmpty()) {
+                when (quotaId) {
+                    "GenerateRequestsPerProjectPerUserPerModelPerDay" -> return "日请求额度已用尽"
+                    "GenerateContentTokensPerProjectPerUserPerModelPerDay" -> return "日 token 额度已用尽"
+                }
+                val lowerId = quotaId.lowercase(Locale.ROOT)
+                if ("perday" !in lowerId) return null
+                return when {
+                    "token" in lowerId -> "日 token 额度已用尽"
+                    "request" in lowerId -> "日请求额度已用尽"
+                    else -> null
+                }
+            }
+            val desc = violation[1].text.orEmpty().lowercase(Locale.ROOT)
+            if ("per day" !in desc || "per minute" in desc) return null
+            val metric = violation[3].text.orEmpty().lowercase(Locale.ROOT)
+            return when {
+                "generate_content_tokens_per_model_per_user" in metric -> "日 token 额度已用尽"
+                "generate_requests_per_model_per_user" in metric -> "日请求额度已用尽"
+                else -> null
+            }
+        }
+
+        // Protobuf field 29 is at [28] (0-based JSPB) or [29] (1-based JSPB with message_id slot).
+        val candidates = listOf(28, 29) + slots.indices.filter { it != 28 && it != 29 }
+        val violationSlot = candidates.firstOrNull { idx ->
+            slots.getOrNull(idx)?.get(0)?.items?.any { violationTitle(it) != null } == true
+        } ?: return emptyList()
+
+        val resetSlot = violationSlot + 4
+        val rawSeconds = slots.getOrNull(resetSlot)?.get(0).long
+            ?: ((violationSlot + 1) until slots.size).firstNotNullOfOrNull { idx ->
+                slots[idx][0].long?.takeIf { it > 1_700_000_000L }
+            }
+        val seconds = rawSeconds?.takeIf { it in 0..Long.MAX_VALUE / 1000 } ?: 0L
+
+        return slots[violationSlot][0].items.mapNotNull { violation ->
+            val title = violationTitle(violation) ?: return@mapNotNull null
+            val model = violation[5].items.firstOrNull { it[0].text == "model" }?.get(1).text
+            val limit = violation[6].long
+            Quota(model, seconds * 1000, if (limit == null) title else "$title（$limit）")
+        }
+    }
+
+    companion object {
+        private fun parse(raw: String): Pair<JsonElement?, JsonElement?> {
+            val body = raw.trim().removePrefix(")]}'").trimStart().let { if (it.startsWith("[,")) "[null," + it.drop(2) else it }
+            val json = runCatching { parseJson(body) }.getOrNull()
+            return json["error"] to json.items.firstOrNull { it[0].integer != null && it[1].text != null }
+        }
+
+        private fun message(raw: String, status: Int): String {
+            val (error, rpc) = parse(raw)
+            return (error["message"].text ?: rpc[1].text)?.takeIf(String::isNotBlank) ?: raw.trim().ifEmpty { "Upstream HTTP $status" }
+        }
+
+        private fun rpcName(raw: String): String? {
+            val (error, rpc) = parse(raw)
+            return error["status"].text ?: when (rpc[0].integer) {
+                3 -> "INVALID_ARGUMENT"
+                4 -> "DEADLINE_EXCEEDED"
+                5 -> "NOT_FOUND"
+                9 -> "FAILED_PRECONDITION"
+                11 -> "OUT_OF_RANGE"
+                13 -> "INTERNAL"
+                else -> null
+            }
+        }
+    }
+}
+
+internal fun clientError(protocol: ApiProtocol, failure: GatewayFailure): JsonElement {
+    val type = when (failure.status) {
+        400, 404 -> "invalid_request_error"
+        401, 403 -> "authentication_error"
+        429 -> "rate_limit_error"
+        else -> "api_error"
+    }
+    val message = failure.message.orEmpty()
+    return when (protocol) {
+        ApiProtocol.GEMINI -> {
+            val status = failure.rpcStatus ?: when (failure.status) {
+                400 -> "INVALID_ARGUMENT"
+                401 -> "UNAUTHENTICATED"
+                403 -> "PERMISSION_DENIED"
+                404 -> "NOT_FOUND"
+                429 -> "RESOURCE_EXHAUSTED"
+                500 -> "INTERNAL"
+                502, 503 -> "UNAVAILABLE"
+                504 -> "DEADLINE_EXCEEDED"
+                else -> "UNKNOWN"
+            }
+            objectOf("error" to objectOf("code" to value(failure.status), "message" to value(message), "status" to value(status)))
+        }
+        else -> objectOf("error" to objectOf("message" to value(message), "type" to value(type), "param" to JsonNull,
+            "code" to (value("model_not_found".takeIf { protocol == ApiProtocol.OPENAI && failure.status == 404 }) ?: JsonNull)))
+    }
+}

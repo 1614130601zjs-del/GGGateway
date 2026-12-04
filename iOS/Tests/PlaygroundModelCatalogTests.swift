@@ -1,0 +1,307 @@
+import Foundation
+import XCTest
+@testable import GGGateway
+
+final class PlaygroundModelCatalogTests: XCTestCase {
+    func testCatalogFiltersUseFamilies() {
+        XCTAssertEqual(PlaygroundCatalogFilter.allCases, [.all, .gemini3, .gemini4, .gemma])
+        let groups: [(String, PlaygroundCatalogFilter)] = [
+            ("gemini-3.8-flash", .gemini3), ("gemini-4-carbon", .gemini4),
+            ("gemma-3", .gemma), ("gemma-4-31b-it", .gemma)
+        ]
+        for (id, filter) in groups {
+            let model = PlaygroundCatalogModel(upstreamModel: id, displayName: id)
+            XCTAssertEqual(PlaygroundCatalogFilter.allCases.filter { $0.includes(model) }, [.all, filter])
+        }
+    }
+
+    func testCarbonRejectsMinimalAndAllModelsRejectNoThinkingSuffix() {
+        let model = "gemini-4-carbon"
+        XCTAssertFalse(PlaygroundModelCatalog.supportsThinkingVariant("MINIMAL", for: model))
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-\(model)-minimal"))
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-\(model)-nothinking", availableModels: [model]))
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-4-neon-nothinking"))
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-3-flash-preview-nothinking"))
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-2.5-pro-nothinking"))
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-2.5-flash-nothinking"))
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-2.5-flash-lite-nothinking"))
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-2.5-flash-low"))
+        XCTAssertNotNil(PlaygroundModelCatalog.resolve("pg-\(model)"))
+        XCTAssertEqual(PlaygroundModelCatalog.resolve("pg-\(model)-high")?.thinkingLevel, "HIGH")
+        XCTAssertEqual(PlaygroundModelCatalog.resolve("pg-gemini-4-neon-xhigh")?.thinkingLevel, "XHIGH")
+    }
+
+    func testListModelsKeepsChatAndRejectsMediaAndInteractionModels() throws {
+        var neon = modelRow("gemini-4-neon")
+        neon[2] = .string("3.0")
+        neon[3] = .string("Gemini 4 Neon")
+        neon[5] = .int(2_097_152)
+        neon[6] = .int(65_536)
+        neon[64] = .array([.int(1), .int(91)])
+        neon[82] = .array([.int(1), .int(3)])
+        neon[85] = .int(1_048_576)
+
+        var image = modelRow("new-image-model")
+        image[64] = .array([.int(1), .int(21)])
+        var mixedOutput = modelRow("another-model")
+        mixedOutput[76] = .array([.int(1)])
+        var transcription = modelRow("new-transcription-model")
+        transcription[64] = .array([.int(1)])
+        transcription[68] = .array([.array([.string("en"), .string("English")])])
+        var tts = modelRow("new-tts-model")
+        tts[64] = .array([.int(1), .int(22)])
+        tts[66] = .array([.array([.string("VoiceA")])])
+        var music = modelRow("new-music-model")
+        music[64] = .array([.int(1)])
+        music[89] = .array([.string("preset")])
+        var interaction = modelRow("new-agent")
+        interaction[78] = .array([.int(1)])
+        var live = modelRow("new-live-model")
+        live[7] = .array([.string("bidiGenerateContent")])
+        let latestAlias = modelRow("gemini-flash-latest")
+
+        let wire = JSONValue.array([.array([neon, image, mixedOutput, transcription, tts, music, interaction, live, latestAlias].map(JSONValue.array))])
+        let models = try PlaygroundCatalogModel.parseListModels(Data((")]}'\n" + wire.encodedString()).utf8))
+        let model = try XCTUnwrap(models.first)
+        XCTAssertEqual(models.map(\.id), ["pg-gemini-4-neon"])
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-flash-latest", availableModels: ["gemini-flash-latest"]))
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-pro-latest-high", availableModels: ["gemini-pro-latest"]))
+        XCTAssertEqual(model.version, "3.0")
+        XCTAssertEqual(model.inputTokenLimit, 2_097_152)
+        XCTAssertEqual(model.outputTokenLimit, 65_536)
+        XCTAssertEqual(model.continuedOutputTokenLimit, 1_048_576)
+        XCTAssertFalse(model.isAvailable(to: .free))
+        XCTAssertTrue(model.isAvailable(to: .pro))
+        XCTAssertEqual(PlaygroundModelCatalog.resolve("models/pg-gemini-4-neon-xhigh", availableModels: [model.upstreamModel])?.thinkingLevel, "XHIGH")
+        XCTAssertNil(PlaygroundModelCatalog.resolve("new-image-model", availableModels: [model.upstreamModel]))
+    }
+
+    func testNewIDsResolveWithTheSamePrefixAsBuiltInModels() {
+        let model = "gemini-new-chat"
+        XCTAssertEqual(PlaygroundModelCatalog.resolve("pg-\(model)", availableModels: [model])?.upstreamModel, model)
+        XCTAssertNil(PlaygroundModelCatalog.resolve(model))
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-2.5-pro"))
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-2.5-flash"))
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-2.5-flash-lite"))
+    }
+
+    func testUnexpectedWireLayoutFailsInsteadOfReplacingTheCacheWithAnEmptyList() throws {
+        XCTAssertThrowsError(try PlaygroundCatalogModel.parseListModels(Data("[[{}]]".utf8)))
+        XCTAssertEqual(try PlaygroundCatalogModel.parseListModels(Data("[[]]".utf8)), [])
+    }
+
+    func testTierBadgeDisappearsWhenAnyAccountCanUseTheModel() {
+        let model = PlaygroundCatalogModel(upstreamModel: "gemini-4-carbon", displayName: "Gemini 4 Carbon", accessModes: [4])
+        var entry = PlaygroundCatalogEntry(model: model)
+        let pro = UUID()
+        let ultra = UUID()
+
+        entry.add(model, accountID: pro, tier: .pro)
+        XCTAssertEqual(entry.requiredTier, .ultra)
+        XCTAssertTrue(entry.accountIDs.isEmpty)
+
+        entry.add(model, accountID: ultra, tier: .ultra)
+        XCTAssertNil(entry.requiredTier)
+        XCTAssertEqual(entry.accountIDs, [ultra])
+    }
+
+    func testTierBadgeShowsTheLowestTierAmongLoadedDirectories() {
+        let ultraModel = PlaygroundCatalogModel(upstreamModel: "gemini-4-carbon", displayName: "Gemini 4 Carbon", accessModes: [4])
+        var proModel = ultraModel
+        proModel.accessModes = [3]
+        var entry = PlaygroundCatalogEntry(model: ultraModel)
+        entry.add(ultraModel, accountID: UUID(), tier: .free)
+        entry.add(proModel, accountID: UUID(), tier: .free)
+        XCTAssertEqual(entry.requiredTier, .pro)
+    }
+
+    func testListsUseProtocolFieldsAndPageThroughTheSameIDs() throws {
+        let models = [
+            PlaygroundCatalogModel(upstreamModel: "gemini-4-neon", displayName: "Gemini 4 Neon",
+                                   version: "3.0", inputTokenLimit: 1_048_576, outputTokenLimit: 65_536,
+                                   continuedOutputTokenLimit: 1_048_576),
+            PlaygroundCatalogModel(upstreamModel: "gemini-4-hydrogen", displayName: "Gemini 4 Hydrogen")
+        ]
+        let openAI = try PlaygroundCatalogModel.listResponse(models, kind: .openAI, query: [:])
+        XCTAssertEqual(openAI["object"], .string("list"))
+        XCTAssertEqual(openAI["data"]?[0]?["id"], .string(models[0].id))
+
+        let gemini = try PlaygroundCatalogModel.listResponse(models, kind: .gemini, query: ["pageSize": "1"])
+        XCTAssertEqual(gemini["models"]?[0]?["name"], .string("models/\(models[0].id)"))
+        XCTAssertEqual(gemini["models"]?[0]?["version"], .string("3.0"))
+        XCTAssertEqual(gemini["models"]?[0]?["inputTokenLimit"], .int(1_048_576))
+        XCTAssertEqual(gemini["models"]?[0]?["outputTokenLimit"], .int(1_048_576))
+        let pageToken = try XCTUnwrap(gemini["nextPageToken"]?.stringValue)
+        let next = try PlaygroundCatalogModel.listResponse(models, kind: .gemini, query: ["pageToken": pageToken])
+        XCTAssertEqual(next["models"]?[0]?["baseModelId"], .string(models[1].upstreamModel))
+        XCTAssertNil(next["nextPageToken"])
+    }
+
+    func testListModelsParsesThinkingLevelsAndRejectsNoThinking() throws {
+        var neon = modelRow("gemini-4-neon")
+        neon[64] = .array([.int(1), .int(25), .int(52)])
+        neon[71] = .array([.null, .null, .null, .null, .null, .int(3), .array([.int(5), .int(3), .int(1), .int(4), .int(2), .int(3)])])
+
+        var restrictedFlash = modelRow("gemini-3-flash-preview")
+        restrictedFlash[64] = .array([.int(1), .int(25), .int(52)])
+        restrictedFlash[71] = .array([.null, .null, .null, .int(1), .null, .int(2), .array([.int(1), .int(2), .int(3)])])
+
+        // Model without capability 52 (even with row[71][3] = 1) has empty thinkingLevels and no suffixes.
+        var flash25 = modelRow("gemini-2.5-flash")
+        flash25[64] = .array([.int(1), .int(25), .int(35)])
+        flash25[71] = .array([.int(0), .int(24_576), .int(0), .int(1)])
+
+        // New unknown model with capability 52 and empty row[71][6] uses safe fallback levels.
+        var fallbackLevelModel = modelRow("gemini-5-preview")
+        fallbackLevelModel[64] = .array([.int(1), .int(25), .int(52)])
+        fallbackLevelModel[71] = .array([.null, .null, .null, .null, .null, .int(2), .array([])])
+
+        // Non-thinking model has empty thinkingLevels and empty suffixes.
+        var gemma = modelRow("gemma-3-27b-it")
+        gemma[64] = .array([.int(1)])
+        gemma[71] = .array([.null, .null, .null, .int(1)])
+
+        let wire = JSONValue.array([.array([neon, restrictedFlash, flash25, fallbackLevelModel, gemma].map(JSONValue.array))])
+        let models = try PlaygroundCatalogModel.parseListModels(Data(wire.encodedString().utf8))
+        let byID = Dictionary(uniqueKeysWithValues: models.map { ($0.upstreamModel, $0) })
+
+        let parsedNeon = try XCTUnwrap(byID["gemini-4-neon"])
+        XCTAssertEqual(parsedNeon.thinkingLevels, ["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"])
+        XCTAssertEqual(parsedNeon.supportedThinkingSuffixes.map(\.suffix), ["-minimal", "-low", "-medium", "-high", "-xhigh"])
+        XCTAssertTrue(parsedNeon.supportsThinkingVariant("XHIGH"))
+
+        let parsedFlash3 = try XCTUnwrap(byID["gemini-3-flash-preview"])
+        XCTAssertEqual(parsedFlash3.thinkingLevels, ["LOW", "MEDIUM", "HIGH"])
+        XCTAssertEqual(parsedFlash3.supportedThinkingSuffixes.map(\.suffix), ["-low", "-medium", "-high"])
+        XCTAssertFalse(parsedFlash3.supportsThinkingVariant("MINIMAL"))
+
+        let parsedFlash25 = try XCTUnwrap(byID["gemini-2.5-flash"])
+        XCTAssertEqual(parsedFlash25.thinkingLevels, [])
+        XCTAssertTrue(parsedFlash25.supportedThinkingSuffixes.isEmpty)
+        XCTAssertFalse(parsedFlash25.supportsThinkingVariant("LOW"))
+
+        let parsedFallback = try XCTUnwrap(byID["gemini-5-preview"])
+        XCTAssertEqual(parsedFallback.thinkingLevels, ["LOW", "MEDIUM", "HIGH"])
+
+        let parsedGemma = try XCTUnwrap(byID["gemma-3-27b-it"])
+        XCTAssertEqual(parsedGemma.thinkingLevels, [])
+        XCTAssertTrue(parsedGemma.supportedThinkingSuffixes.isEmpty)
+    }
+
+    func testResolveAndConvertersHonorLiveCatalogThinkingCapabilities() throws {
+        // Brand-new model ID with XHIGH from ListModels (not in hardcoded list).
+        let nova = PlaygroundCatalogModel(
+            upstreamModel: "gemini-5-nova", displayName: "Gemini 5 Nova",
+            thinkingLevels: ["LOW", "HIGH", "XHIGH"]
+        )
+        // Known model whose live catalog omits MINIMAL and XHIGH.
+        let restrictedNeon = PlaygroundCatalogModel(
+            upstreamModel: "gemini-4-neon", displayName: "Gemini 4 Neon",
+            thinkingLevels: ["LOW", "MEDIUM", "HIGH"]
+        )
+        let flash25 = PlaygroundCatalogModel(
+            upstreamModel: "gemini-2.5-flash", displayName: "Gemini 2.5 Flash",
+            thinkingLevels: []
+        )
+
+        let accountID = UUID()
+        let entries = [nova, restrictedNeon, flash25].map { model -> PlaygroundCatalogEntry in
+            var entry = PlaygroundCatalogEntry(model: model)
+            entry.add(model, accountID: accountID, tier: .pro)
+            return entry
+        }
+
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-5-nova-minimal", discoveredEntries: entries))
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-5-nova-nothinking", discoveredEntries: entries))
+        let novaXHigh = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-5-nova-xhigh", discoveredEntries: entries))
+        XCTAssertEqual(novaXHigh.thinkingLevel, "XHIGH")
+        XCTAssertEqual(novaXHigh.catalogAccountIDs, [accountID])
+
+        // Live metadata overrides built-in fallback and rejects -minimal / -xhigh / -nothinking on restrictedNeon.
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-4-neon-minimal", discoveredEntries: entries))
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-4-neon-xhigh", discoveredEntries: entries))
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-4-neon-nothinking", discoveredEntries: entries))
+        let neonBase = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-4-neon", discoveredEntries: entries))
+
+        // Non-level models reject both thinking levels and -nothinking.
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-2.5-flash-nothinking", discoveredEntries: entries))
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-2.5-flash-low", discoveredEntries: entries))
+
+        // APIConverters uses spec's live capabilities instead of hardcoded model names.
+        let messages: JSONValue = .array([.object(["role": .string("user"), "content": .string("Think")])])
+        let novaBase = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-5-nova", discoveredEntries: entries))
+        let novaGemini = try APIConverters.openAIToGeminiRequest(
+            .object(["messages": messages, "reasoning_effort": .string("xhigh")]), spec: novaBase
+        )
+        XCTAssertEqual(novaGemini["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("XHIGH"))
+        let novaWire = try MakerSuiteWireEncoder.encodeRequest(novaGemini, upstreamModel: novaBase.upstreamModel)
+        XCTAssertEqual(novaWire[MakerSuiteWireEncoder.RequestSlot.config][MakerSuiteWireEncoder.ConfigSlot.thinking]?[3], .int(6))
+
+        let neonDegraded = try APIConverters.openAIToGeminiRequest(
+            .object(["messages": messages, "reasoning_effort": .string("xhigh")]), spec: neonBase
+        )
+        XCTAssertEqual(neonDegraded["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("HIGH"))
+    }
+
+    func testLegacyCachedCatalogModelsDecodeWithConservativeDefaults() throws {
+        let legacyJSON = """
+            [
+              {"upstreamModel":"gemini-4-neon","displayName":"Neon","accessModes":[]},
+              {"upstreamModel":"gemini-4-carbon","displayName":"Carbon","accessModes":[4]},
+              {"upstreamModel":"gemini-3-flash-preview","displayName":"Flash 3","accessModes":[]},
+              {"upstreamModel":"gemini-2.5-flash","displayName":"Flash 2.5","accessModes":[],"canDisableThinking":true},
+              {"upstreamModel":"gemini-2.5-pro","displayName":"Pro 2.5","accessModes":[]},
+              {"upstreamModel":"gemma-3-27b-it","displayName":"Gemma 3","accessModes":[]}
+            ]
+            """
+        let decoded = try JSONDecoder().decode([PlaygroundCatalogModel].self, from: Data(legacyJSON.utf8))
+        let byID = Dictionary(uniqueKeysWithValues: decoded.map { ($0.upstreamModel, $0) })
+
+        let neon = try XCTUnwrap(byID["gemini-4-neon"])
+        XCTAssertNil(neon.thinkingLevels)
+        XCTAssertEqual(neon.effectiveThinkingLevels, ["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"])
+        XCTAssertEqual(neon.supportedThinkingSuffixes.map(\.suffix), ["-minimal", "-low", "-medium", "-high", "-xhigh"])
+
+        let carbon = try XCTUnwrap(byID["gemini-4-carbon"])
+        XCTAssertEqual(carbon.effectiveThinkingLevels, ["LOW", "MEDIUM", "HIGH"])
+
+        let flash3 = try XCTUnwrap(byID["gemini-3-flash-preview"])
+        XCTAssertEqual(flash3.effectiveThinkingLevels, ["MINIMAL", "LOW", "MEDIUM", "HIGH"])
+
+        let flash25 = try XCTUnwrap(byID["gemini-2.5-flash"])
+        XCTAssertEqual(flash25.effectiveThinkingLevels, [])
+        XCTAssertTrue(flash25.supportedThinkingSuffixes.isEmpty)
+
+        let pro25 = try XCTUnwrap(byID["gemini-2.5-pro"])
+        XCTAssertEqual(pro25.effectiveThinkingLevels, [])
+        XCTAssertTrue(pro25.supportedThinkingSuffixes.isEmpty)
+
+        let gemma = try XCTUnwrap(byID["gemma-3-27b-it"])
+        XCTAssertTrue(gemma.supportedThinkingSuffixes.isEmpty)
+    }
+
+    func testBenefitTierDecodingTreatsOmittedDefaultEnumAsFree() throws {
+        XCTAssertEqual(AccountTier.parseBenefitTierResponse("[]"), .free)
+        XCTAssertEqual(AccountTier.parseBenefitTierResponse("[null]"), .free)
+        XCTAssertEqual(AccountTier.parseBenefitTierResponse(")]}'\n[]"), .free)
+        XCTAssertEqual(AccountTier.parseBenefitTierResponse("[0]"), .free)
+        XCTAssertEqual(AccountTier.parseBenefitTierResponse("[1]"), .pro)
+        XCTAssertEqual(AccountTier.parseBenefitTierResponse("[2]"), .ultra)
+        XCTAssertEqual(AccountTier.parseBenefitTierResponse("[3]"), .free)
+        XCTAssertNil(AccountTier.parseBenefitTierResponse("[99]"))
+        XCTAssertNil(AccountTier.parseBenefitTierResponse("{}"))
+        XCTAssertNil(AccountTier.parseBenefitTierResponse(""))
+
+        let legacySession = try JSONDecoder().decode(StoredSession.self, from: Data(#"{"accountTier":"plus"}"#.utf8))
+        XCTAssertEqual(legacySession.accountTier, .free)
+        XCTAssertNil(legacySession.accountTier.headerValue)
+    }
+
+    private func modelRow(_ id: String) -> [JSONValue] {
+        var row = Array(repeating: JSONValue.null, count: 91)
+        row[0] = .string("models/\(id)")
+        row[7] = .array([.string("generateContent")])
+        row[64] = .array([.int(1)])
+        return row
+    }
+}

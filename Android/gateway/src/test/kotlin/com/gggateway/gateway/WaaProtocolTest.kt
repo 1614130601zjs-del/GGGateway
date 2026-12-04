@@ -228,12 +228,25 @@ class WaaProtocolTest {
                 client.fetchLoggingContext(0, "test-key", "v1_test", "TestAgent", jar)
             }
 
+            statusCode = 403
+            responseBody = """{"error":{"message":"The caller does not have permission"}}"""
+            val forbidden = assertFailsWith<WaaFailure.HttpFailure> {
+                client.createChallenge(0, null, "TestAgent", jar)
+            }
+            assertEquals(403, forbidden.statusCode)
+
+            statusCode = 401
+            responseBody = """{"error":{"message":"Invalid authentication credentials."}}"""
+            assertFailsWith<WaaFailure.AuthRequired> {
+                client.createChallenge(0, null, "TestAgent", jar)
+            }
+
             statusCode = 500
             responseBody = """{"error":{"message":"Terms service unavailable"}}"""
             assertFailsWith<WaaFailure.HttpFailure> {
                 client.submitAcceptTerms(0, "test-key", "v1_test", """["users/me"]""", "TestAgent", jar)
             }
-            assertEquals(3, persisted.size)
+            assertEquals(5, persisted.size)
         } finally {
             server.stop(0)
         }

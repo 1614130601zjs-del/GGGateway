@@ -20,6 +20,8 @@ internal class InvocationTrace(
     private val protocol = initial.protocol
     private var clientFinishReason: String? = null
     private var errorStatus: String? = null
+    private val seenToolCallIds = HashSet<String>()
+    private val seenGroundingUrls = HashSet<String>()
     var record = initial
         private set
     val durationMs: Long get() = clockMs()
@@ -192,8 +194,38 @@ internal class InvocationTrace(
     }
 
     fun observe(chunk: GenerationChunk) {
-        if (record.stream && (chunk.parts.isNotEmpty() || chunk.promptBlocked)) firstContent()
-        val names = chunk.parts.mapNotNull { it["functionCall"]["name"].text?.takeIf(String::isNotBlank) }
+        val hasRenderablePart = chunk.parts.any { part ->
+            !part["text"].text.isNullOrEmpty() ||
+                part["inlineData"].present != null ||
+                part["fileData"].present != null ||
+                part["executableCode"].present != null ||
+                part["codeExecutionResult"].present != null ||
+                !part["functionCall"]["name"].text?.trim().isNullOrEmpty()
+        }
+        if (record.ttftMs == null && (!record.stream || hasRenderablePart)) {
+            firstContent(if (record.stream) "收到首包" else "收到上游首段响应")
+        }
+        var addedTools = 0
+        val newToolNames = mutableListOf<String>()
+        for (part in chunk.parts) {
+            val fn = part["functionCall"]
+            val rawName = fn["name"].text?.trim()?.takeIf(String::isNotEmpty) ?: continue
+            val callId = fn["id"].text?.trim().orEmpty()
+            if (callId.isNotEmpty()) {
+                if (seenToolCallIds.size >= 256 || !seenToolCallIds.add(callId.takeUtf16Safe(256))) continue
+            }
+            addedTools++
+            val safeName = DiagnosticRedaction.sanitize(rawName).takeUtf16Safe(128)
+            newToolNames += safeName
+        }
+        val previousGroundingCount = seenGroundingUrls.size
+        if (chunk.grounding != null && seenGroundingUrls.size < 256) {
+            for (raw in chunk.grounding.at(1).items) {
+                val uri = raw[0][0].text?.trim()?.takeIf(String::isNotEmpty) ?: continue
+                seenGroundingUrls.add(uri.takeUtf16Safe(2_048))
+                if (seenGroundingUrls.size >= 256) break
+            }
+        }
         val usage = chunk.usage
         val previousGenerated = record.outputTotal ?: 0L
         val nextOutput = usage?.let { maxOf(record.outputTokens ?: 0L, it.output) } ?: record.outputTokens
@@ -212,9 +244,12 @@ internal class InvocationTrace(
                 endMs = nowMs
             }
         }
+        val nextToolCount = if (addedTools > 0) (record.toolCallCount ?: 0) + addedTools else record.toolCallCount
         record = record.copy(finishReason = chunk.finish ?: record.finishReason,
             blocked = record.blocked || chunk.promptBlocked || isSafetyFinish(chunk.finish),
-            tools = (record.tools + names).distinct().take(256),
+            tools = (record.tools + newToolNames).distinct().take(32),
+            toolCallCount = nextToolCount,
+            groundingSources = maxOf(record.groundingSources, seenGroundingUrls.size),
             inputTokens = usage?.let { maxOf(record.inputTokens ?: 0L, it.input) } ?: record.inputTokens,
             toolInputTokens = usage?.let { maxOf(record.toolInputTokens, it.tools) } ?: record.toolInputTokens,
             cacheTokens = usage?.let { maxOf(record.cacheTokens, it.cached) } ?: record.cacheTokens,
@@ -235,11 +270,17 @@ internal class InvocationTrace(
                 } else updated
             } else updated
         }
+        for (name in newToolNames) {
+            event("工具调用", name)
+        }
+        if (previousGroundingCount == 0 && seenGroundingUrls.isNotEmpty()) {
+            event("搜索来源", "收到搜索来源")
+        }
         if (durationMs - lastPublished > 250) update { it }
     }
 
     fun returningBufferedResponse() {
-        if (!record.stream) firstContent()
+        if (!record.stream) firstContent("收到上游首段响应")
     }
 
     fun observeClientResponse(body: JsonElement) {
@@ -253,10 +294,10 @@ internal class InvocationTrace(
         kind?.takeIf(String::isNotBlank)?.let { errorStatus = DiagnosticRedaction.sanitize(it).takeUtf16Safe(128) }
     }
 
-    private fun firstContent() {
+    private fun firstContent(title: String = "收到首包") {
         if (record.ttftMs != null) return
         update { it.copy(ttftMs = durationMs) }
-        event("收到首包")
+        event(title)
     }
 
     suspend fun finish(status: InvocationStatus, httpStatus: Int, error: String?, captureId: String?, grounding: Int) {
@@ -435,11 +476,14 @@ internal class RequestCapture(val headers: String) {
         if (number == 1) {
             rounds.clear()
             previousBytes = 0
+        } else if (rounds.lastOrNull()?.value?.number == number) {
+            rounds.removeLast()
+        } else {
+            previousBytes += rounds.lastOrNull()?.bytes ?: 0
         }
-        previousBytes += rounds.lastOrNull()?.bytes ?: 0
         // Keep up to 512 KiB of earlier rounds, with room for both fields of the latest round.
-        while (rounds.size >= 16 || previousBytes > CAPTURE_FIELD_LIMIT) {
-            previousBytes -= rounds.removeFirst().bytes
+        while (rounds.size >= 16 || previousBytes > CAPTURE_FIELD_LIMIT && rounds.isNotEmpty()) {
+            previousBytes = (previousBytes - rounds.removeFirst().bytes).coerceAtLeast(0)
         }
         rounds.addLast(SavedRound(CaptureRound(number, requestWire.text(), response), requestWire.size + raw.size))
     }

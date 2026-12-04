@@ -376,11 +376,13 @@ class StorageCompatibilityTest {
 
     @Test fun bufferedTraceMeasuresFirstResponseAndZeroTokenStreamsDoNotAlterRate() {
         val store = InvocationStore(java.io.File(".")) { GatewayConfig() }
-        val trace = InvocationTrace(store, InvocationRecord(status = InvocationStatus.ACTIVE))
+        var nowMs = 120L
+        val trace = InvocationTrace(store, InvocationRecord(status = InvocationStatus.ACTIVE)) { nowMs }
         trace.observe(GenerationChunk(parts = listOf(objectOf("text" to value("upstream fragment")))))
-        assertNull(trace.record.ttftMs)
+        assertEquals(120L, trace.record.ttftMs)
+        nowMs = 950L
         trace.returningBufferedResponse()
-        assertNotNull(trace.record.ttftMs)
+        assertEquals(120L, trace.record.ttftMs)
         val successful = InvocationRecord(delivery = Delivery.SSE.label, status = InvocationStatus.SUCCESS,
             durationMs = 1100, ttftMs = 100, outputTokens = 30)
         val zero = successful.copy(outputTokens = 0, durationMs = 50_000)

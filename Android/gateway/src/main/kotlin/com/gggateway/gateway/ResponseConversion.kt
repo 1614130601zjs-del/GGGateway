@@ -16,6 +16,7 @@ internal class PartBuffer(
     private val coalesceSignedTail: Boolean,
     private val limit: Long = 32L * 1024 * 1024,
     private val partLimit: Int = 65_536,
+    private val visibleTextOnly: Boolean = false,
 ) {
     private data class TextPart(val text: StringBuilder, val thought: Boolean, var signature: String?)
     private var pending: TextPart? = null
@@ -26,11 +27,18 @@ internal class PartBuffer(
 
     fun append(part: JsonObject) {
         if (overflow) return
-        val text = part["text"].text
-        val signature = part["thoughtSignature"].text
+        val rawText = part["text"].text
+        val rawSignature = part["thoughtSignature"].text
         val thought = part["thought"].boolean == true
-        val textOnly = text != null && part.keys.all { it == "text" || it == "thought" || it == "thoughtSignature" }
-        bytes += if (textOnly) text!!.length * 2L + (signature?.length ?: 0) * 2L else retainedSize(part)
+        val textOnly = rawText != null && part.keys.all { it == "text" || it == "thought" || it == "thoughtSignature" }
+        val text = if (visibleTextOnly && thought && textOnly) "" else rawText
+        val signature = when {
+            rawSignature.isNullOrEmpty() -> null
+            visibleTextOnly -> "1"
+            else -> rawSignature
+        }
+        val sanitizedPart = if (visibleTextOnly && !textOnly) JsonObject(part - "thoughtSignature") else part
+        bytes += if (textOnly) text!!.length * 2L + (signature?.length ?: 0) * 2L + 32L else retainedSize(sanitizedPart)
         if (bytes > limit) {
             overflow = true
             parts.clear()
@@ -49,7 +57,7 @@ internal class PartBuffer(
             parts.clear()
             return
         }
-        if (textOnly) pending = TextPart(StringBuilder(text!!), thought, signature) else parts.add(part)
+        if (textOnly) pending = TextPart(StringBuilder(text!!), thought, signature) else parts.add(sanitizedPart)
     }
 
     private fun retainedSize(value: JsonElement, depth: Int = 0): Long {
@@ -76,8 +84,15 @@ internal class PartBuffer(
     }
 
     private fun flush() {
-        pending?.let { parts.add(objectOf("text" to value(it.text.toString()), "thought" to value(true.takeIf { _ -> it.thought }),
-            "thoughtSignature" to value(it.signature))) }
+        pending?.let {
+            parts.add(
+                objectOf(
+                    "text" to value(it.text.toString()),
+                    "thought" to value(true.takeIf { _ -> it.thought }),
+                    "thoughtSignature" to value(it.signature.takeUnless { _ -> visibleTextOnly }),
+                ),
+            )
+        }
         pending = null
     }
 }
@@ -95,11 +110,12 @@ internal class ResponseConversion(
     private val created = Instant.now().epochSecond
     private val buffered = when {
         !stream -> PartBuffer(protocol == ApiProtocol.OPENAI)
-        includeGrounding && protocol == ApiProtocol.OPENAI ->
-            PartBuffer(coalesceSignedTail = true, limit = 4L * 1024 * 1024, partLimit = CAPTURE_CHUNK_COUNT)
         capture -> PartBuffer(protocol == ApiProtocol.OPENAI, CAPTURE_FIELD_LIMIT.toLong(), CAPTURE_CHUNK_COUNT)
         else -> null
     }
+    private val citationsBuffer = if (stream && includeGrounding && protocol == ApiProtocol.OPENAI) {
+        PartBuffer(coalesceSignedTail = true, limit = 4L * 1024 * 1024, partLimit = 4_096, visibleTextOnly = true)
+    } else null
     private val grounding = Grounding()
     private var feedback: JsonObject? = null
     private var promptBlocked = false
@@ -137,7 +153,10 @@ internal class ResponseConversion(
         if (!blocked) chunk.finishMessage?.let { finishMessage = it }
         val newGrounding = chunk.grounding?.let(grounding::add)
         val parts = chunk.parts.map(::preparePart)
-        parts.forEach { part -> buffered?.append(part) }
+        parts.forEach { part ->
+            buffered?.append(part)
+            citationsBuffer?.append(part)
+        }
         if (buffered?.overflow == true && !stream) throw GatewayFailure(502, "响应超过一次性返回的大小上限，请使用流式请求。")
         if (!stream) return
         when (protocol) {
@@ -158,7 +177,9 @@ internal class ResponseConversion(
             ApiProtocol.GEMINI -> Unit
             else -> {
                 startOpenAI(emit)
-                val citations = if (includeGrounding && buffered?.overflow == false) annotations(grounding.json(), buffered.result()) else emptyList()
+                val citations = if (includeGrounding && citationsBuffer?.overflow == false) {
+                    annotations(grounding.json(), citationsBuffer.result())
+                } else emptyList()
                 if (citations.isNotEmpty()) emit(OutputEvent(openAIChunk(objectOf("annotations" to JsonArray(citations)))))
                 if (!hasText && toolCount == 0 && !visibleFinishMessage.isNullOrBlank()) {
                     emit(OutputEvent(openAIChunk(objectOf("content" to value(visibleFinishMessage)))))

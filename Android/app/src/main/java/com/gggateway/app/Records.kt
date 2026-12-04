@@ -212,7 +212,6 @@ internal fun RecordsScreen(runtime: BridgeRuntime, nav: BridgeNavigation) {
     val section = nav.recordSection
     var callsQuery by key(nav.recordsRevision) { rememberSaveable { mutableStateOf("") } }
     var captureQuery by rememberSaveable { mutableStateOf("") }
-    var logsQuery by rememberSaveable { mutableStateOf("") }
     val callsState = key(nav.recordsRevision) { rememberSaveableStateHolder() }
     val diagnosticsState = rememberSaveableStateHolder()
     val focus = LocalFocusManager.current
@@ -233,8 +232,8 @@ internal fun RecordsScreen(runtime: BridgeRuntime, nav: BridgeNavigation) {
                 CaptureList(runtime, nav, captureQuery)
             }
             RecordSection.LOGS -> diagnosticsState.SaveableStateProvider(RecordSection.LOGS.name) {
-                SearchBox(logsQuery, { logsQuery = it }, "搜索日志")
-                RuntimeLogs(runtime, nav, logsQuery)
+                SearchBox(nav.logsQuery, { nav.logsQuery = it }, "搜索日志")
+                RuntimeLogs(runtime, nav, nav.logsQuery)
             }
         }
     }
@@ -291,6 +290,10 @@ private fun InvocationList(runtime: BridgeRuntime, nav: BridgeNavigation, query:
     }
 
     val records = historyRange(runtime, since = since, untilExclusive = untilExclusive)
+    val archivedRevision by runtime.invocations.revision.collectAsStateWithLifecycle()
+    val historicalOptions by produceState(com.gggateway.gateway.HistoricalFilterOptions(), archivedRevision) {
+        value = runtime.invocations.historicalFilterOptions()
+    }
     val cutoff = range.window?.let { window ->
         val deadlines = remember(records, window) {
             records.flatMap { rec ->
@@ -305,7 +308,7 @@ private fun InvocationList(runtime: BridgeRuntime, nav: BridgeNavigation, query:
         deadlineClock(deadlines) - window
     } ?: since
 
-    val accountLabels = remember(records, preferences.accounts) {
+    val accountLabels = remember(records, historicalOptions.accountLabels, preferences.accounts) {
         buildMap {
             records.forEach { record ->
                 record.accountId?.let { putIfAbsent(it, record.accountLabel.ifBlank { "历史账号" }) }
@@ -313,6 +316,7 @@ private fun InvocationList(runtime: BridgeRuntime, nav: BridgeNavigation, query:
                     if (att.accountId.isNotBlank()) putIfAbsent(att.accountId, att.accountLabel.ifBlank { "历史账号" })
                 }
             }
+            historicalOptions.accountLabels.forEach { (id, label) -> putIfAbsent(id, label) }
             preferences.accounts.forEach { put(it.id, it.label) }
         }
     }
@@ -369,9 +373,9 @@ private fun InvocationList(runtime: BridgeRuntime, nav: BridgeNavigation, query:
         }
         map
     }
-    val allKnownModels = remember(preferences.accounts, records, model) {
+    val allKnownModels = remember(preferences.accounts, records, historicalOptions.models, model) {
         val cat = Catalog.merge(preferences.accounts).entries.map { it.model.name }
-        val hist = records.map { it.filterModel }
+        val hist = records.map { it.filterModel } + historicalOptions.models
         ModelQuotaStore.orderedUniqueUpstreamModels(
             cat + hist + listOfNotNull(model),
             emptyMap(),
@@ -392,7 +396,7 @@ private fun InvocationList(runtime: BridgeRuntime, nav: BridgeNavigation, query:
             ) &&
                 (search.isEmpty() || listOf(
                     record.model, record.upstreamModel, record.accountLabel, record.id, record.path,
-                    record.error.orEmpty(), record.httpStatus?.toString().orEmpty(),
+                    record.error.orEmpty(), record.errorStatus.orEmpty(), record.httpStatus?.toString().orEmpty(),
                 ).any { it.contains(search, ignoreCase = true) })
         }
     }
@@ -1334,7 +1338,8 @@ private fun InvocationTags(record: InvocationRecord, schedulingOnly: Boolean = f
         if (record.switchCount > 0) add("切号 ×${record.switchCount}")
         if (record.continued > 0) add("续写 ${record.continued} 轮")
         if (!schedulingOnly) {
-            if (record.tools.isNotEmpty()) add("工具 ×${record.tools.size}")
+            val toolCount = record.toolCallCount ?: record.tools.size
+            if (toolCount > 0) add("工具 ×$toolCount")
             if (record.groundingSources > 0) add("搜索来源 ${record.groundingSources}")
             if (record.imageInput) add("图片输入")
             if (record.blocked) add("内容拦截")
@@ -1756,8 +1761,14 @@ private fun RuntimeLogsToolbar(runtime: BridgeRuntime, nav: BridgeNavigation) {
     var copying by remember { mutableStateOf(false) }
     var waitingForExport by rememberSaveable { mutableStateOf(false) }
     var exportBatch by rememberSaveable { mutableStateOf<Long?>(null) }
+    fun matchesLogFilter(entry: RuntimeLog, minLevel: LogLevel?, term: String): Boolean =
+        (minLevel == null || entry.level >= minLevel) &&
+            (term.isEmpty() || entry.message.contains(term, ignoreCase = true) || entry.category.contains(term, ignoreCase = true))
+
     val exportLogs = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         val target = exportBatch
+        val activeLevel = nav.logsLevel
+        val activeTerm = nav.logsQuery.trim()
         waitingForExport = false
         exportBatch = null
         if (uri != null) runtime.scope.perform(runtime) {
@@ -1766,14 +1777,20 @@ private fun RuntimeLogsToolbar(runtime: BridgeRuntime, nav: BridgeNavigation) {
                 withContext(Dispatchers.IO) {
                     val stream = resolver.openOutputStream(uri) ?: error("无法保存日志文件。")
                     stream.bufferedWriter().use { writer ->
-                        runtime.logs.visit(target) { record -> writer.appendLine(record.dumpLine()); true }
+                        runtime.logs.visit(target) { record ->
+                            if (matchesLogFilter(record, activeLevel, activeTerm)) {
+                                writer.appendLine(record.dumpLine())
+                            }
+                            true
+                        }
                     }
                 }
-                toast("已保存日志")
+                        toast(if (activeLevel != null || activeTerm.isNotEmpty()) "已保存筛选日志" else "已保存日志")
             } finally { copying = false }
         }
     }
     val selected = nav.selectedLogLaunchId
+    val hasLogFilter = nav.logsLevel != null || nav.logsQuery.isNotBlank()
     val hasLiveLogs by remember(runtime) { runtime.logs.latest.map { it.isNotEmpty() }.distinctUntilChanged() }
         .collectAsStateWithLifecycle(initialValue = false)
     val enabled = (selected != null || hasLiveLogs) && !copying && !waitingForExport
@@ -1787,14 +1804,18 @@ private fun RuntimeLogsToolbar(runtime: BridgeRuntime, nav: BridgeNavigation) {
             exportBatch = null
             toast(error.message ?: "无法导出日志文件")
         }
-    }) { Icon(BridgeIcons.Export, "导出日志文件") }
+    }) { Icon(BridgeIcons.Export, if (hasLogFilter) "导出筛选后的日志" else "导出日志文件") }
     IconButton(enabled = enabled, onClick = {
+        val activeLevel = nav.logsLevel
+        val activeTerm = nav.logsQuery.trim()
+        val filteredCopy = activeLevel != null || activeTerm.isNotEmpty()
         scope.perform(runtime) {
             copying = true
             try {
                 val buffer = StringBuilder()
                 var copied = 0
                 val complete = runtime.logs.visit(selected) { entry ->
+                    if (!matchesLogFilter(entry, activeLevel, activeTerm)) return@visit true
                     val line = entry.dumpLine()
                     if (line.length + buffer.length + 1 > clipboardCharacterLimit) false
                     else {
@@ -1818,12 +1839,12 @@ private fun RuntimeLogsToolbar(runtime: BridgeRuntime, nav: BridgeNavigation) {
                     copied == 0 -> toast("暂无日志")
                     else -> {
                         copyText(context, "运行日志", buffer.toString(), sensitive = true)
-                        toast("已复制 $copied 条日志")
+                        toast(if (filteredCopy) "已复制 $copied 条筛选日志" else "已复制 $copied 条日志")
                     }
                 }
             } finally { copying = false }
         }
-    }) { Icon(BridgeIcons.Copy, "复制全部日志") }
+    }) { Icon(BridgeIcons.Copy, if (hasLogFilter) "复制筛选后的日志" else "复制当前批次日志") }
     IconButton(enabled = enabled, onClick = { clear = LogClearTarget(selected) }) { Icon(Icons.Outlined.Delete, "清空所选批次的日志") }
     clear?.let { target ->
         AlertDialog(onDismissRequest = { clear = null }, title = { Text("清空所选启动批次的日志？") },
@@ -1844,7 +1865,7 @@ private fun RuntimeLogsToolbar(runtime: BridgeRuntime, nav: BridgeNavigation) {
 private fun RuntimeLogs(runtime: BridgeRuntime, nav: BridgeNavigation, search: String) {
     val selected = nav.selectedLogLaunchId
     val reload = nav.logListRevision
-    var level by rememberSaveable { mutableStateOf<LogLevel?>(null) }
+    val level = nav.logsLevel
     var count by rememberSaveable(selected, reload) { mutableIntStateOf(600) }
     val launches by produceState<List<LogLaunch>?>(null, reload) { value = runtime.logs.launches() }
     val live = if (selected == null) runtime.logs.latest.collectAsStateWithLifecycle().value else emptyList()
@@ -1880,7 +1901,7 @@ private fun RuntimeLogs(runtime: BridgeRuntime, nav: BridgeNavigation, search: S
                             LogLevel.ERROR -> "ERROR"
                             else -> "$filter+"
                         }
-                        RecordFilterPill(label, level == filter) { level = filter }
+                        RecordFilterPill(label, level == filter) { nav.logsLevel = filter }
                     }
                 }
             }

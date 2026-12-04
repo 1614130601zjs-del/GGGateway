@@ -36,6 +36,13 @@ internal object ApiProtocolSerializer : StoredEnumSerializer<ApiProtocol>("ApiPr
 enum class AccountTier(val label: String) {
     UNKNOWN("未知"), FREE("Free"), PRO("Pro"), ULTRA("Ultra");
 
+    val headerValue: String?
+        get() = when (this) {
+            PRO -> "TIER1"
+            ULTRA -> "TIER2"
+            FREE, UNKNOWN -> null
+        }
+
     companion object {
         val quotaTiers: List<AccountTier> = listOf(FREE, PRO, ULTRA)
 

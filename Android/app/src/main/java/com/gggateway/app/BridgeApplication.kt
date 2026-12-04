@@ -249,12 +249,24 @@ class BridgeRuntime(val context: Context) {
         refreshing.value += account.id
         try {
             if (reload) {
-                try { signers.refreshPage(account) } catch (error: GatewayFailure) {
+                try {
+                    signers.refreshPage(account)
+                } catch (error: GatewayFailure) {
+                    if (error is com.gggateway.gateway.AuthRequiredFailure) {
+                        state.updateAccount(account.id, account.revision) {
+                            if (!signers.isEditing(account.id)) it.copy(loginRequired = true) else it
+                        }
+                    }
                     logs.log("Session", "[${account.label}] ${error.message}", LogLevel.WARN)
+                    if (error.status == 401 || error is com.gggateway.gateway.AuthRequiredFailure ||
+                        error is com.gggateway.gateway.VerificationRequiredFailure || error is com.gggateway.gateway.RegionPaused
+                    ) {
+                        return
+                    }
                 }
             }
             if (state.snapshot.regionPause == null) {
-                client.refresh(account.id)
+                client.refresh(account.id, allowDisabled = true)
             }
         } finally { refreshing.value -= account.id }
     }

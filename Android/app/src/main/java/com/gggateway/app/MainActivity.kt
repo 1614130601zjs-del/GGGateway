@@ -164,6 +164,8 @@ internal class BridgeNavigation {
     var todayAccount by mutableStateOf<String?>(null)
     var recordSection by mutableStateOf(RecordSection.CALLS)
     var selectedLogLaunchId by mutableStateOf<Long?>(null)
+    var logsQuery by mutableStateOf("")
+    var logsLevel by mutableStateOf<com.gggateway.gateway.LogLevel?>(null)
     var logListRevision by mutableStateOf(0)
     var initialRecordRange by mutableStateOf(HistoryRange.CURRENT_CYCLE)
     var initialRecordModel by mutableStateOf<String?>(null)
@@ -310,7 +312,9 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
         { message -> scope.launch { snackbar.currentSnackbarData?.dismiss(); snackbar.showSnackbar(message) } }
     }
     LaunchedEffect(runtime) { nav.bind(runtime) }
-    LaunchedEffect(requested, nav.page) { if (!requested) nav.closeAccountWeb() }
+    LaunchedEffect(requested, settings.config.signerMode, nav.page) {
+        if (!requested || settings.config.signerMode != com.gggateway.gateway.SignerMode.FULL_PAGE) nav.closeAccountWeb()
+    }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, runtime) {
         val observer = LifecycleEventObserver { _, event ->
@@ -418,7 +422,7 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
             ) { padding ->
                 Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
                     when (val page = nav.page) {
-                        Page.Models -> ModelDirectory(nav, catalogAccounts, phase, toggle)
+                        Page.Models -> ModelDirectory(runtime, nav, catalogAccounts, phase, toggle)
                         is Page.Model -> ModelDetail(catalogAccounts, page.id)
                         Page.Add -> AddAccountScreen(runtime, nav, settings.accounts.size)
                         is Page.Login -> LoginScreen(runtime, nav, page)

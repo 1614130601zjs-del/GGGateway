@@ -27,6 +27,7 @@ import com.gggateway.gateway.Account
 import com.gggateway.gateway.AccountCookieJar
 import com.gggateway.gateway.AccountCookieSource
 import com.gggateway.gateway.AccountSigner
+import com.gggateway.gateway.AccountTier
 import com.gggateway.gateway.ApiProtocol
 import com.gggateway.gateway.AuthRequiredFailure
 import com.gggateway.gateway.BrowserUserAgent
@@ -304,7 +305,11 @@ class AndroidSignerPool(
                 page.requireOpen()
                 val info = page.metadata
                 state.updateAccount(account.id, account.revision) { current ->
-                    current.copy(email = info.email.ifBlank { current.email }, authUser = info.authUser ?: current.authUser)
+                    current.copy(
+                        email = info.email.ifBlank { current.email },
+                        authUser = info.authUser ?: current.authUser,
+                        tier = if (info.detectedTier != AccountTier.UNKNOWN) info.detectedTier else current.tier,
+                    )
                 }
                 checkUsable(account)
                 page.requireOpen()
@@ -384,7 +389,11 @@ class AndroidSignerPool(
                 }
                 if (page.alive) {
                     state.updateAccount(account.id, account.revision) {
-                        it.copy(email = metadata.email.ifBlank { it.email }, authUser = metadata.authUser ?: it.authUser)
+                        it.copy(
+                            email = metadata.email.ifBlank { it.email },
+                            authUser = metadata.authUser ?: it.authUser,
+                            tier = if (metadata.detectedTier != AccountTier.UNKNOWN) metadata.detectedTier else it.tier,
+                        )
                     }
                     setStatus(account.id, if (page.mode == SignerMode.WAA_BRIDGE) "WAA 已就绪" else "已连接")
                     ready = true
@@ -842,6 +851,10 @@ class AndroidSignerPool(
         page.references = (page.references - 1).coerceAtLeast(0)
         if (pages[page.account.profileName] !== page && page.references == 0 && page.displays == 0 && page.alive) {
             page.destroy(GatewayFailure(503, "签名器已释放。"))
+            if (pages[page.account.profileName] == null) {
+                setStatus(page.account.id, null)
+            }
+            ready = pages.values.any { it.signed }
             daemonSignal()
             return
         }
@@ -860,7 +873,13 @@ class AndroidSignerPool(
     private fun daemonSignal() { changedSlots.update { it + 1 } }
     private fun setStatus(id: String, message: String?) = statuses.update { if (message != null) it + (id to message) else it - id }
 
-    internal data class PageMetadata(val authUser: Int? = null, val email: String = "", val apiKey: String = "", val headers: Map<String, String> = emptyMap())
+    internal data class PageMetadata(
+        val authUser: Int? = null,
+        val email: String = "",
+        val apiKey: String = "",
+        val headers: Map<String, String> = emptyMap(),
+        val detectedTier: AccountTier = AccountTier.UNKNOWN,
+    )
     private class PageChanged(val from: Long) : Exception("网页已跳转")
     private class RendererGone : GatewayFailure(502, "账号网页的渲染进程已退出。")
     private data class Navigation(
@@ -1293,6 +1312,11 @@ class AndroidSignerPool(
             }
             is WaaFailure.AuthRequired, is WaaFailure.NotSignedIn ->
                 AuthRequiredFailure(error.message.orEmpty().ifBlank { "当前账号登录已失效，请重新登录 Google 账号。" })
+            is WaaFailure.HttpFailure -> if (error.statusCode == 403) {
+                GatewayFailure(403, error.message.orEmpty().ifBlank { "WAA 初始化被拒绝。" })
+            } else {
+                GatewayFailure(502, error.message.orEmpty().ifBlank { "WAA 初始化失败。" })
+            }
             else -> GatewayFailure(502, error.message.orEmpty().ifBlank { "WAA 初始化失败。" })
         }
 
@@ -1300,7 +1324,13 @@ class AndroidSignerPool(
             if (!alive) return PageMetadata()
             val url = Uri.parse(view.url.orEmpty())
             if (!studio(url)) return PageMetadata()
-            val index = url.pathSegments.takeIf { it.firstOrNull() == "u" }?.getOrNull(1)?.toIntOrNull()?.takeIf { it >= 0 }
+            val index = url.pathSegments.let { segs ->
+                when {
+                    segs.firstOrNull() == "u" -> segs.getOrNull(1)?.toIntOrNull()?.takeIf { it >= 0 }
+                    segs.firstOrNull() == "prompts" -> 0
+                    else -> null
+                }
+            }
             val fallback = PageMetadata(authUser = index)
             if (!pageHook || loading.value || failure.value != null) return fallback
             return try {
@@ -1313,20 +1343,34 @@ class AndroidSignerPool(
         }
 
         suspend fun sign(digest: String, reload: Boolean): String {
-            val result = onReadyDocument(reload) {
-                if (!signed) initializeDocument()
-                call("await window.__ggSignerBridge.signDigest(${JSONObject.quote(digest)})")
+            suspend fun signDocument(forceReload: Boolean): String {
+                val result = onReadyDocument(forceReload) {
+                    if (forceReload || !signed) initializeDocument(forceReload)
+                    call("await window.__ggSignerBridge.signDigest(${JSONObject.quote(digest)})")
+                }
+                val proof = result.optString("proof").takeIf { it.startsWith('!') } ?: throw GatewayFailure(502, "网页签名结果无效。")
+                metadata = readMetadata(result)
+                signerReady.value = true
+                return proof
             }
-            val proof = result.optString("proof").takeIf { it.startsWith('!') } ?: throw GatewayFailure(502, "网页签名结果无效。")
-            metadata = readMetadata(result)
-            signerReady.value = true
-            return proof
+            return try {
+                signDocument(reload)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (reload || error is RegionPaused || error is VerificationRequiredFailure || error is AuthRequiredFailure || error is RendererGone) {
+                    throw error
+                }
+                checkUsable(account)
+                logs.log("Session", "[${account.label}] 网页签名异常，重载页面后重试：${error.message}", LogLevel.WARN)
+                signDocument(true)
+            }
         }
 
-        suspend fun bootstrap(reload: Boolean): PageMetadata = onReadyDocument(reload) { initializeDocument() }
+        suspend fun bootstrap(reload: Boolean): PageMetadata = onReadyDocument(reload) { initializeDocument(reload) }
 
-        private suspend fun initializeDocument(): PageMetadata {
-            val result = call("await window.__ggSignerBridge.bootstrap(false)")
+        private suspend fun initializeDocument(reload: Boolean = false): PageMetadata {
+            val result = call("await window.__ggSignerBridge.bootstrap($reload)")
             if (!result.optBoolean("ok")) throw GatewayFailure(502, result.optString("error", "页面初始化失败。"))
             metadata = readMetadata(result)
             signerReady.value = true
@@ -1345,7 +1389,7 @@ class AndroidSignerPool(
                 if (location.isEmpty()) throw GatewayFailure(502, failure.value ?: "页面加载失败。")
                 val uri = Uri.parse(location)
                 if (!studio(uri)) {
-                    if (googleLoginHost(uri.host.orEmpty(), "accounts")) throw GatewayFailure(401, "Google 账号尚未登录。")
+                    if (googleLoginHost(uri.host.orEmpty(), "accounts")) throw AuthRequiredFailure("Google 账号尚未登录。")
                     if (uri.host == "www.google.com" && uri.path?.startsWith("/sorry/") == true) {
                         throw GatewayFailure(502, "Google 登录需要在账号网页中完成验证。")
                     }
@@ -1394,9 +1438,27 @@ class AndroidSignerPool(
 
         private fun readMetadata(data: JSONObject): PageMetadata {
             val raw = data.optJSONObject("templateHeaders")
-            val headers = raw?.keys()?.asSequence()?.associateWith { raw.optString(it) }.orEmpty()
-            return PageMetadata(data.optString("authuser").toIntOrNull()?.takeIf { it >= 0 },
-                data.optString("email").takeIf { '@' in it }.orEmpty(), data.optString("apiKey"), headers)
+            var detectedTier = AccountTier.UNKNOWN
+            val headers = buildMap {
+                if (raw != null) {
+                    for (key in raw.keys()) {
+                        val value = raw.optString(key)
+                        if (key.equals("x-aistudio-g1-tier", ignoreCase = true)) {
+                            val parsed = AccountTier.fromHeader(value)
+                            if (parsed != AccountTier.UNKNOWN) detectedTier = parsed
+                            if (value.trim().equals("TIER0", ignoreCase = true)) continue
+                        }
+                        put(key, value)
+                    }
+                }
+            }
+            return PageMetadata(
+                authUser = data.optString("authuser").toIntOrNull()?.takeIf { it >= 0 },
+                email = data.optString("email").takeIf { '@' in it }.orEmpty(),
+                apiKey = data.optString("apiKey"),
+                headers = headers,
+                detectedTier = detectedTier,
+            )
         }
 
         private fun reject(error: Exception) {

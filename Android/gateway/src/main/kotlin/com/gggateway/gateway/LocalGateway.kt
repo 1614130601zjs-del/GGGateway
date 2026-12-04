@@ -10,7 +10,6 @@ import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.call
 import io.ktor.server.application.serverConfig
-import io.ktor.server.cio.CIO
 import io.ktor.server.cio.CIOApplicationEngine
 import io.ktor.server.engine.EmbeddedServer
 import io.ktor.server.engine.connector
@@ -28,6 +27,7 @@ import io.ktor.utils.io.writeStringUtf8
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
@@ -78,7 +78,7 @@ class LocalGateway(
     private val elapsedTime: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     private val lifecycle = Mutex()
-    private val listeners = mutableListOf<EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>>()
+    private val listeners = mutableListOf<EmbeddedServer<GatewayCioEngine, CIOApplicationEngine.Configuration>>()
     private val status = MutableStateFlow(GatewayPhase.STOPPED)
     private val startedAt = MutableStateFlow<Long?>(null)
     private val requests = mutableSetOf<Job>()
@@ -159,7 +159,6 @@ class LocalGateway(
 
     private suspend fun open(address: String, port: Int, id: Long) {
         val listenerConfig = serverConfig {
-            // CIO reports bind failures to start() and also throws them from its server coroutine.
             parentCoroutineContext = CoroutineExceptionHandler { _, error ->
                 if (!error.isBindException()) {
                     logs.log("HTTP", "监听 $address:$port 异常：${error.message ?: error.javaClass.simpleName}", LogLevel.ERROR)
@@ -178,7 +177,7 @@ class LocalGateway(
                 }
             }
         }
-        val server = embeddedServer(CIO, listenerConfig) {
+        val server = embeddedServer(GatewayCio, listenerConfig) {
             connector { host = address; this.port = port }
             reuseAddress = true
             connectionIdleTimeoutSeconds = 1_830
@@ -222,7 +221,7 @@ class LocalGateway(
             if (method == HttpMethod.Options) {
                 if (origin != null) {
                     call.response.header(HttpHeaders.AccessControlAllowMethods, "GET, POST, OPTIONS")
-                    call.response.header(HttpHeaders.AccessControlAllowHeaders, "Authorization, Content-Type, X-API-Key, X-Goog-API-Key")
+                    call.response.header(HttpHeaders.AccessControlAllowHeaders, "*, Authorization")
                 } else call.response.header(HttpHeaders.Allow, "GET, POST, OPTIONS")
                 call.respondText("", status = HttpStatusCode.NoContent)
                 return
@@ -298,6 +297,8 @@ class LocalGateway(
             end = if (stopped) InvocationStatus.ERROR else InvocationStatus.CANCELLED
             errorMessage = if (stopped) "本地服务已停止。" else "Client disconnected"
         }
+        val requestJob = currentCoroutineContext().job
+        var disconnect: DisposableHandle? = null
         try {
             try {
                 if (capturesOn) {
@@ -305,7 +306,9 @@ class LocalGateway(
                     capture = RequestCapture(DiagnosticRedaction.sanitize(headers))
                 }
                 val request = readRequest(call, contentLength, trace.record.id.takeIf { capturesOn })
-                val name = target?.groupValues?.get(1) ?: request["model"].text.orEmpty()
+                val name = target?.groupValues?.get(1)
+                    ?: request["model"].text?.takeIf(String::isNotBlank)
+                    ?: "pg-${Playground.BOOTSTRAP_MODEL}"
                 val delivery = requestedDelivery ?: if (request["stream"].boolean == true) Delivery.SSE else Delivery.ONE
                 val safeName = diagnosticField(name, 256)
                 trace.update { it.copy(model = safeName, delivery = delivery.label) }
@@ -321,6 +324,10 @@ class LocalGateway(
                 val conversion = ResponseConversion(protocol, spec, delivery != Delivery.ONE, request["stream_options"]["include_usage"].boolean ?: true,
                     search, capturesOn, signatures)
                 response = conversion
+                disconnect = call.attributes[ClientSocketReadJob].invokeOnCompletion {
+                    requestJob.cancel(CancellationException("Client disconnected"))
+                }
+                currentCoroutineContext().ensureActive()
                 streamPower.acquire().use {
                     if (delivery == Delivery.ONE) {
                         upstream.generate(spec, wire, catalog, trace, capture) { conversion.accept(it) {} }
@@ -328,12 +335,14 @@ class LocalGateway(
                         val payload = conversion.clientResponse() ?: throw GatewayFailure(502, "上游响应为空。")
                         if (capturesOn) clientResponse = capturedJson(payload)
                         trace.returningBufferedResponse()
+                        disconnect?.dispose()
                         call.json(payload)
                         trace.observeClientResponse(payload)
                         ensureLive(id)
                         conversion.commitSignatures()
                     } else {
-                        val streaming = streamGeneration(call, id, protocol, delivery, spec, wire, catalog, trace, capture, conversion)
+                        val streaming = streamGeneration(call, id, protocol, delivery, spec, wire, catalog, trace, capture, conversion,
+                            upstreamFinished = { disconnect?.dispose() })
                         code = streaming.first
                         errorMessage = streaming.second
                         end = if (code == 200) InvocationStatus.SUCCESS else InvocationStatus.ERROR
@@ -348,6 +357,7 @@ class LocalGateway(
                 end = InvocationStatus.ERROR
                 errorMessage = failure.message
                 if (!call.response.isCommitted) {
+                    disconnect?.dispose()
                     if (failure.retryAfter != null) call.response.header(HttpHeaders.RetryAfter, failure.retryAfter.toString())
                     val payload = clientError(protocol, failure)
                     if (capturesOn) clientResponse = capturedJson(payload)
@@ -361,6 +371,7 @@ class LocalGateway(
         } catch (_: ClientDisconnected) {
             interrupted()
         } finally {
+            disconnect?.dispose()
             val captured = capture
             withContext(NonCancellable) {
                 val captureId = if (captured != null) runCatching {
@@ -384,7 +395,7 @@ class LocalGateway(
 
     private suspend fun streamGeneration(
         call: ApplicationCall, id: Long, protocol: ApiProtocol, delivery: Delivery, spec: ModelSpec, wire: JsonArray, catalog: Catalog,
-        trace: InvocationTrace, capture: RequestCapture?, conversion: ResponseConversion,
+        trace: InvocationTrace, capture: RequestCapture?, conversion: ResponseConversion, upstreamFinished: () -> Unit,
     ): Pair<Int, String?> = coroutineScope {
         data class Message(val event: OutputEvent? = null, val failure: GatewayFailure? = null)
         val messages = Channel<Message>(1)
@@ -433,6 +444,7 @@ class LocalGateway(
                         message.failure?.let { failure = it }
                         message.event?.let { write(it) }
                     }
+                    upstreamFinished()
                     ensureLive(id)
                     val error = failure
                     if (error != null) write(OutputEvent(clientError(protocol, error)))
@@ -497,6 +509,7 @@ class LocalGateway(
             }
         }
         if (headers.getAll(HttpHeaders.Host).orEmpty().size != 1) throw GatewayFailure(400, "Expected one Host header")
+        if (headers.getAll(HttpHeaders.Origin).orEmpty().size > 1) throw GatewayFailure(400, "Multiple Origin headers are not allowed")
         val lengths = headers.getAll(HttpHeaders.ContentLength).orEmpty()
         val encodings = headers.getAll(HttpHeaders.TransferEncoding).orEmpty()
         if (lengths.size > 1 || encodings.size > 1 || lengths.isNotEmpty() && encodings.isNotEmpty()) {

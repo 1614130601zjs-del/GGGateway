@@ -2,6 +2,36 @@ import Combine
 import Foundation
 import Network
 
+private final class ClientDisconnectWatch: @unchecked Sendable {
+    @TaskLocal static var current: ClientDisconnectWatch?
+
+    private let lock = NSLock()
+    private var armed = false
+    private var peerClosed = false
+
+    func arm(cancelling connection: NWConnection) throws {
+        let shouldCancel = lock.withLock { () -> Bool in
+            armed = true
+            return peerClosed
+        }
+        if shouldCancel {
+            connection.cancel()
+            throw CancellationError()
+        }
+    }
+
+    func disarm() {
+        lock.withLock { armed = false }
+    }
+
+    func markPeerClosed() -> Bool {
+        lock.withLock {
+            peerClosed = true
+            return armed
+        }
+    }
+}
+
 @MainActor
 final class LocalHTTPServer: ObservableObject {
     @Published private(set) var isRunning = false
@@ -465,21 +495,38 @@ final class LocalHTTPServer: ObservableObject {
             }
             let request = head.request(body: try await parser.readBody(head))
             try Task.checkCancellation()
-            // Watch for a reset while the response is being prepared. A clean read EOF can be a valid TCP half-close.
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, _, error in
-                if error != nil { connection.cancel() }
-            }
+            let isGeneration = request.method == "POST"
+                && (request.path == "/v1/chat/completions" || parseGeminiActionPath(request.path) != nil)
+            let disconnectWatch = isGeneration ? ClientDisconnectWatch() : nil
+            Self.observePeerClosure(connection, watch: disconnectWatch)
             let routeOrigin = try LocalBrowserAccess.origin(
                 for: head, port: port, hasAPIKey: hasLocalAPIKey, allowLANAccess: effectiveAllowLANAccess
             )
-            await LocalBrowserAccess.$allowedOrigin.withValue(routeOrigin) {
-                await route(request, connection: connection, listenerID: listenerID)
+            await ClientDisconnectWatch.$current.withValue(disconnectWatch) {
+                await LocalBrowserAccess.$allowedOrigin.withValue(routeOrigin) {
+                    await route(request, connection: connection, listenerID: listenerID)
+                }
             }
         } catch let error as HTTPRequestError where !Task.isCancelled {
             let payload = ClientAPIError.response(kind: .openAI, status: error.status, message: error.message)
             await sendJSON(connection, status: error.status, value: payload)
         } catch {
             connection.cancel()
+        }
+    }
+
+    private nonisolated static func observePeerClosure(_ connection: NWConnection, watch: ClientDisconnectWatch?) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { _, _, isComplete, error in
+            if error != nil {
+                _ = watch?.markPeerClosed()
+                connection.cancel()
+            } else if isComplete {
+                if watch?.markPeerClosed() == true {
+                    connection.cancel()
+                }
+            } else {
+                Self.observePeerClosure(connection, watch: watch)
+            }
         }
     }
 
@@ -631,6 +678,9 @@ final class LocalHTTPServer: ObservableObject {
         var sseHeadersSent = false
         do {
             let geminiBody = try APIConverters.openAIToGeminiRequest(body, spec: spec)
+            try ClientDisconnectWatch.current?.arm(cancelling: connection)
+            defer { ClientDisconnectWatch.current?.disarm() }
+            try Task.checkCancellation()
             let upstreamStream = upstream.streamGenerateContent(
                 geminiBody: geminiBody, spec: spec, trace: trace, capture: capture
             )
@@ -656,6 +706,7 @@ final class LocalHTTPServer: ObservableObject {
                         }
                     }
                 }
+                ClientDisconnectWatch.current?.disarm()
                 try Task.checkCancellation()
                 if !sseHeadersSent {
                     try await sendStreamHeaders(connection)
@@ -700,6 +751,7 @@ final class LocalHTTPServer: ObservableObject {
                     chunks.append(chunk)
                     responseCapture?.appendUpstreamChunk(chunk, forMerge: false)
                 }
+                ClientDisconnectWatch.current?.disarm()
                 try Task.checkCancellation()
                 let merged = MakerSuiteWireDecoder.mergeChunks(chunks, coalesceSignedTail: true)
                 let openAIResp = APIConverters.openAINonStreamResponse(
@@ -772,6 +824,9 @@ final class LocalHTTPServer: ObservableObject {
         var beganJSONArray = false
         do {
             let geminiBody = try APIConverters.prepareNativeGeminiRequest(body, spec: spec)
+            try ClientDisconnectWatch.current?.arm(cancelling: connection)
+            defer { ClientDisconnectWatch.current?.disarm() }
+            try Task.checkCancellation()
             let upstreamStream = upstream.streamGenerateContent(
                 geminiBody: geminiBody, spec: spec, trace: trace, capture: capture
             )
@@ -794,6 +849,7 @@ final class LocalHTTPServer: ObservableObject {
                     }
                     beganJSONArray = !sseFormat
                 }
+                ClientDisconnectWatch.current?.disarm()
                 try Task.checkCancellation()
                 if !streamHeadersSent {
                     try await sendStreamHeaders(connection, asSSE: sseFormat)
@@ -822,6 +878,7 @@ final class LocalHTTPServer: ObservableObject {
                     chunks.append(chunk)
                     responseCapture?.appendUpstreamChunk(chunk, forMerge: false)
                 }
+                ClientDisconnectWatch.current?.disarm()
                 try Task.checkCancellation()
                 let merged = MakerSuiteWireDecoder.mergeChunks(chunks)
                 try await writeJSON(connection, status: 200, value: merged)

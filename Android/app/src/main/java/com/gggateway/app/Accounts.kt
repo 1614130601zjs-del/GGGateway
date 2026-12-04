@@ -75,6 +75,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -413,7 +414,7 @@ private fun AccountCard(runtime: BridgeRuntime, nav: BridgeNavigation, account: 
                 }
                 else -> {
                     AccountActionButton(if (refreshing) "刷新中" else "刷新", Icons.Outlined.Refresh,
-                        enabled = running && !regionPaused && account.enabled && !refreshing) {
+                        enabled = running && !regionPaused && !refreshing) {
                         scope.perform(runtime) { runtime.refresh(account) }
                     }
                     if (clearsCooldownOnCard) {
@@ -509,7 +510,7 @@ internal fun AccountActionsMenu(runtime: BridgeRuntime, nav: BridgeNavigation, a
                     DropdownMenuItem(text = { Text("查看本周期调用") }, onClick = { closeThen { nav.calls(account.id) } })
                     DropdownMenuItem(text = { Text("查看模型额度") }, onClick = { closeThen { nav.openQuotas(account.id) } })
                     if (signedIn) DropdownMenuItem(text = { Text(if (refreshing) "刷新中" else "刷新") },
-                        enabled = running && !regionPaused && account.enabled && !refreshing,
+                        enabled = running && !regionPaused && !refreshing,
                         onClick = { closeThen { scope.perform(runtime) { runtime.refresh(account) } } })
                 }
                 if (includePrimaryActions || signedIn && !credentialActionsOnCard) {
@@ -609,7 +610,9 @@ private fun AccountOrder(
                 ) {
                     AccountIdentity(account, index + 1, status, Modifier.weight(1f))
                     DotStatusText(status.title, tone)
-                    Box(Modifier.size(44.dp).pointerInput(account.id, index, accountIndexes) {
+                    val currentIndex by rememberUpdatedState(index)
+                    val currentIndexes by rememberUpdatedState(accountIndexes)
+                    Box(Modifier.size(44.dp).pointerInput(account.id) {
                         detectVerticalDragGestures(onDragStart = {
                             dragged = account.id
                             offset = 0f
@@ -622,13 +625,13 @@ private fun AccountOrder(
                                 val center = row?.let { it.offset + it.size / 2f + offset }
                                 val nearest = center?.let { y ->
                                     rows.asSequence().filter { candidate ->
-                                        (candidate.key as? String)?.let(accountIndexes::containsKey) == true
+                                        (candidate.key as? String)?.let(currentIndexes::containsKey) == true
                                     }
                                         .minByOrNull { abs(it.offset + it.size / 2f - y) }
                                 }
-                                val destination = (nearest?.key as? String)?.let(accountIndexes::get)
+                                val destination = (nearest?.key as? String)?.let(currentIndexes::get)
                                 dragged = null
-                                if (destination != null && destination != index) {
+                                if (destination != null && destination != currentIndex) {
                                     runtime.scope.perform(runtime) { runtime.state.reorder(account.id, destination) }
                                 }
                             }

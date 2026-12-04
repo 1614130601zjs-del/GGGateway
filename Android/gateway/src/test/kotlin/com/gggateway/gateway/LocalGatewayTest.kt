@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -165,6 +166,41 @@ class LocalGatewayTest {
         }
     }
 
+    @Test fun generationSendsPaidTierHeaderAndResolvesUnknownTierOnFirstCall() = runBlocking {
+        val account = Account(label = "fixture", signedIn = true)
+        val sentTier = AtomicReference<String?>()
+        val benefitReply = AtomicReference(200 to "[0]")
+        fixture(
+            listOf(account),
+            benefitTierReply = { benefitReply.get() },
+            onGenerationTierHeader = sentTier::set,
+        ) { service ->
+            val expectedHeaders = listOf(
+                AccountTier.PRO to "TIER1",
+                AccountTier.ULTRA to "TIER2",
+                AccountTier.FREE to null,
+            )
+            for ((tier, expected) in expectedHeaders) {
+                service.state.updateAccount(account.id) { it.copy(tier = tier) }
+                assertEquals(200, service.request("/v1/chat/completions", chat).statusCode())
+                assertEquals(expected, sentTier.get(), "Generation header for ${tier.name}")
+            }
+
+            // Newly signed-in account with UNKNOWN tier resolves BenefitTier before its first GenerateContent call.
+            benefitReply.set(200 to "[1]")
+            service.state.updateAccount(account.id) { it.copy(tier = AccountTier.UNKNOWN) }
+            assertEquals(200, service.request("/v1/chat/completions", chat).statusCode())
+            assertEquals("TIER1", sentTier.get())
+            assertEquals(AccountTier.PRO, service.state.account(account.id)?.tier)
+
+            // If BenefitTier lookup fails transiently, UNKNOWN sends no g1-tier header.
+            benefitReply.set(503 to "unavailable")
+            service.state.updateAccount(account.id) { it.copy(tier = AccountTier.UNKNOWN) }
+            assertEquals(200, service.request("/v1/chat/completions", chat).statusCode())
+            assertNull(sentTier.get())
+        }
+    }
+
     @Test fun capturePreviewTruncatesWhileDetailPreservesFullLargeClientBody() = runBlocking {
         fixture(listOf(Account(label = "fixture", signedIn = true))) { service ->
             val image = "abcd".repeat(300_000)
@@ -228,10 +264,29 @@ class LocalGatewayTest {
         }
     }
 
-    @Test fun authorization403MarksReloginAfterRefreshAndRegionPauseStays403() = runBlocking {
+    @Test fun permission403DoesNotRequireReloginWhile401DoesAndRegionPauseStays403() = runBlocking {
         val account = Account(signedIn = true, label = "fixture")
         fixture(listOf(account), generationReply = { 403 to """{"error":{"message":"The caller does not have permission"}}""" }) { service ->
             assertEquals(403, service.request("/v1/chat/completions", chat).statusCode())
+            assertEquals(2, service.upstreamRequests.get())
+            assertFalse(service.state.account(account.id)?.loginRequired == true)
+            assertTrue(service.state.account(account.id)?.available == true)
+        }
+        val first = Account(signedIn = true, label = "first")
+        val second = Account(signedIn = true, label = "second")
+        fixture(listOf(first, second), generationReply = { cookie ->
+            if (cookie.contains("fixture-first")) {
+                403 to """{"error":{"message":"The caller does not have permission"}}"""
+            } else {
+                200 to batch(frame("fallback ok", 1, Usage(10, 4, 0, 0, 0, 14)))
+            }
+        }) { service ->
+            assertEquals(200, service.request("/v1/chat/completions", chat).statusCode())
+            assertEquals(3, service.upstreamRequests.get())
+            assertFalse(service.state.account(first.id)?.loginRequired == true)
+        }
+        fixture(listOf(account), generationReply = { 401 to """{"error":{"message":"Invalid authentication credentials."}}""" }) { service ->
+            assertEquals(401, service.request("/v1/chat/completions", chat).statusCode())
             assertEquals(2, service.upstreamRequests.get())
             assertTrue(service.state.account(account.id)?.loginRequired == true)
         }
@@ -384,6 +439,213 @@ class LocalGatewayTest {
         }
     }
 
+    @Test fun corsWildcardHeadersDuplicateOriginAndContinuationRound2RetryAndCooldownGuard() = runBlocking {
+        val account = Account(label = "fixture", signedIn = true)
+        val roundCalls = AtomicInteger()
+        fixture(
+            listOf(account),
+            settings = { it.copy(autoRetry = true, retryCount = 1, retryIntervalMs = 0) },
+            generationReply = {
+                when (roundCalls.incrementAndGet()) {
+                    1 -> 200 to batch(
+                        frame("part1-", 22, Usage(10, 3, 1, 0, 0, 14)),
+                        frame(null, null, checkpoint = "cp-2"),
+                    )
+                    2 -> 503 to """{"error":{"message":"This model is currently experiencing high demand."}}"""
+                    else -> 200 to batch(frame("part2", 1, Usage(14, 7, 1, 0, 0, 22)))
+                }
+            },
+        ) { service ->
+            val preflight = service.request("/v1/chat/completions", method = "OPTIONS", origin = "https://example.com")
+            assertEquals(204, preflight.statusCode())
+            assertEquals("*, Authorization", preflight.headers().firstValue("Access-Control-Allow-Headers").orElse(""))
+            assertEquals(
+                400,
+                service.requestStatus(
+                    "/v1/chat/completions",
+                    listOf("Origin: http://127.0.0.1:${service.port}", "Origin: http://localhost:${service.port}", "Content-Length: 2"),
+                    "{}",
+                ),
+            )
+
+            // Continuation Round 2 retries transient 503 highDemand without repeating Round 1, and replaces failed Round 2 capture.
+            val continuedBody = """{"model":"pg-gemini-4-neon","messages":[{"role":"user","content":"hi"}],"max_tokens":100000}"""
+            val continued = service.request("/v1/chat/completions", continuedBody)
+            assertEquals(200, continued.statusCode(), continued.body())
+            assertEquals("part1-part2", parseJson(continued.body())["choices"].at(0)["message"]["content"].text)
+            assertEquals(3, roundCalls.get())
+            withTimeout(5_000) { service.invocations.revision.first { it >= 1L } }
+            val captureId = assertNotNull(service.invocations.query(0).first { it.httpStatus == 200 }.captureId)
+            val savedRounds = assertNotNull(service.captures.detail(captureId)).upstreamRounds
+            assertEquals(listOf(1, 2), savedRounds.map { it.number })
+            assertContains(savedRounds[1].rawResponse, "part2")
+            assertFalse("high demand" in savedRounds[1].rawResponse)
+        }
+
+        // First-call BenefitTier Set-Cookie and concurrent cookie rotation during Round 1 retry are both used immediately.
+        val cookieAcc = Account(label = "cookie", signedIn = true)
+        val seenCookies = mutableListOf<String>()
+        val retryTurn = AtomicInteger()
+        val benefitCalls = AtomicInteger()
+        fixture(
+            listOf(cookieAcc),
+            settings = { it.copy(autoRetry = true, retryCount = 1, retryIntervalMs = 0) },
+            benefitTierSetCookie = { "SIDCC=from-benefit-${benefitCalls.incrementAndGet()}; Path=/" },
+            benefitTierReply = { 200 to "[1]" },
+            generationReply = { cookieHeader ->
+                seenCookies += cookieHeader
+                if (retryTurn.incrementAndGet() == 1) {
+                    503 to """{"error":{"message":"This model is currently experiencing high demand."}}"""
+                } else {
+                    200 to batch(frame("ok", 1, Usage(5, 2, 0, 0, 0, 7)))
+                }
+            },
+            onAfterFirstGenerationAttempt = { updateCookie ->
+                updateCookie(cookieAcc.id, "SIDCC=from-concurrent; Path=/")
+            },
+        ) { service ->
+            assertEquals(1, benefitCalls.get())
+            seenCookies.clear()
+            retryTurn.set(0)
+            service.state.updateAccount(cookieAcc.id) { it.copy(tier = AccountTier.UNKNOWN) }
+            assertEquals(200, service.request("/v1/chat/completions", chat).statusCode())
+            assertEquals(2, benefitCalls.get())
+            assertEquals(2, seenCookies.size)
+            assertContains(seenCookies[0], "SIDCC=from-benefit-2")
+            assertFalse("SIDCC=from-benefit-1" in seenCookies[0])
+            assertContains(seenCookies[1], "SIDCC=from-concurrent")
+        }
+
+        // Short 5xx cooldown does not overwrite an existing longer daily-quota cooldown.
+        val longUntil = System.currentTimeMillis() + 3_600_000L
+        val preCooled = Account(label = "fixture", signedIn = true)
+        val stateHolder = AtomicReference<GatewayState?>()
+        fixture(
+            listOf(preCooled),
+            generationReply = {
+                runBlocking {
+                    stateHolder.get()?.updateAccount(preCooled.id) {
+                        it.copy(cooldowns = mapOf("gemini-4-neon" to Cooldown(longUntil, "日请求额度已用尽")))
+                    }
+                }
+                500 to """{"error":{"message":"Internal upstream error"}}"""
+            },
+        ) { service ->
+            stateHolder.set(service.state)
+            assertEquals(500, service.request("/v1/chat/completions", chat).statusCode())
+            assertEquals(longUntil, service.state.account(preCooled.id)?.cooldowns?.get("gemini-4-neon")?.until)
+        }
+    }
+
+    @Test fun clientDisconnectCancelsHangingUpstreamBeforeFirstByteMidStreamAndPreservesIncompleteBody400() = runBlocking {
+        // 1) Clean TCP FIN before upstream emits first byte cancels immediately (both streaming and non-streaming).
+        for (stream in listOf(false, true)) {
+            val upstreamStarted = CompletableDeferred<Unit>()
+            val releaseUpstream = CountDownLatch(1)
+            val account = Account(label = "cancel-$stream", signedIn = true)
+            try {
+                fixture(
+                    listOf(account),
+                    onGenerationExchange = { exchange ->
+                        upstreamStarted.complete(Unit)
+                        releaseUpstream.await(10, TimeUnit.SECONDS)
+                        val bytes = batch(frame("late", 1, Usage(5, 2, 0, 0, 0, 7))).toByteArray()
+                        runCatching {
+                            exchange.sendResponseHeaders(200, bytes.size.toLong())
+                            exchange.responseBody.use { it.write(bytes) }
+                        }
+                        true
+                    },
+                ) { service ->
+                    Socket("127.0.0.1", service.port).use { peer ->
+                        peer.soTimeout = 5_000
+                        service.sendChat(peer, stream = stream)
+                        withTimeout(5_000) { upstreamStarted.await() }
+                        // Normal close() sends clean TCP FIN (not SO_LINGER RST).
+                    }
+                    // Must cancel and settle as 499 BEFORE releaseUpstream is released.
+                    val settled = withTimeout(2_000) {
+                        service.invocations.visible.first {
+                            it.isNotEmpty() && it.values.none { row -> row.status == InvocationStatus.ACTIVE }
+                        }
+                    }
+                    val record = settled.values.single()
+                    assertEquals(499, record.httpStatus, "stream=$stream error=${record.error}")
+                    assertEquals(InvocationStatus.CANCELLED, record.status)
+                    releaseUpstream.countDown()
+                }
+            } finally {
+                releaseUpstream.countDown()
+            }
+        }
+
+        // 2) Clean TCP FIN between streaming Chunk 1 and Chunk 2 cancels immediately during silent pause.
+        val releaseChunk2 = CountDownLatch(1)
+        val streamAccount = Account(label = "midstream", signedIn = true)
+        try {
+            fixture(
+                listOf(streamAccount),
+                onGenerationExchange = { exchange ->
+                    exchange.sendResponseHeaders(200, 0)
+                    runCatching {
+                        val out = exchange.responseBody
+                        // Emit partial JSON stream array without closing brackets so WireDecoder yields Chunk 1 and waits.
+                        val firstFrame = ")]}'\n[[" + frame("first-chunk", null, Usage(5, 2, 0, 0, 0, 7)).toString() + ","
+                        out.write(firstFrame.toByteArray())
+                        out.flush()
+                        releaseChunk2.await(10, TimeUnit.SECONDS)
+                        out.write((frame("second-chunk", 1, Usage(5, 4, 0, 0, 0, 9)).toString() + "]]").toByteArray())
+                        out.flush()
+                        out.close()
+                    }
+                    true
+                },
+            ) { service ->
+                Socket("127.0.0.1", service.port).use { peer ->
+                    peer.soTimeout = 5_000
+                    service.sendChat(peer, stream = true)
+                    val reader = peer.getInputStream().bufferedReader()
+                    var sawFirst = false
+                    while (!sawFirst) {
+                        val line = reader.readLine() ?: break
+                        if ("first-chunk" in line) sawFirst = true
+                    }
+                    assertTrue(sawFirst, "Expected first SSE chunk before closing socket")
+                    assertEquals(InvocationStatus.ACTIVE, service.invocations.visible.value.values.single().status)
+                    // Normal close() sends clean TCP FIN while upstream is paused before Chunk 2.
+                }
+                val settled = withTimeout(2_000) {
+                    service.invocations.visible.first {
+                        it.isNotEmpty() && it.values.none { row -> row.status == InvocationStatus.ACTIVE }
+                    }
+                }
+                val record = settled.values.single()
+                assertEquals(499, record.httpStatus, record.error)
+                assertEquals(InvocationStatus.CANCELLED, record.status)
+                releaseChunk2.countDown()
+            }
+        } finally {
+            releaseChunk2.countDown()
+        }
+
+        // 3) Truncated request body with half-close still returns 400 Incomplete request body (not 499).
+        fixture(listOf(Account(label = "truncated", signedIn = true))) { service ->
+            Socket("127.0.0.1", service.port).use { peer ->
+                peer.soTimeout = 5_000
+                service.sendRaw(peer, "POST", "/v1/chat/completions", listOf("Content-Length: 100", "Connection: close"), "{\"model\":")
+                peer.shutdownOutput()
+                val statusLine = peer.getInputStream().bufferedReader().readLine().orEmpty()
+                assertContains(statusLine, " 400 ")
+            }
+            val settled = withTimeout(2_000) {
+                service.invocations.visible.first {
+                    it.isNotEmpty() && it.values.none { row -> row.status == InvocationStatus.ACTIVE }
+                }
+            }
+            assertEquals(400, settled.values.single().httpStatus)
+        }
+    }
+
     private class Fixture(val key: String, val upstreamRequests: AtomicInteger, val invocations: InvocationStore,
         val captures: RawTrafficStore, val gateway: LocalGateway, val state: GatewayState) {
         val port: Int get() = state.snapshot.config.port
@@ -444,21 +706,39 @@ class LocalGatewayTest {
     private suspend fun fixture(accounts: List<Account>, continueGeneration: Boolean = false, generationOutput: String = "fixture output",
         beforeSign: suspend () -> Unit = {}, settings: (GatewayConfig) -> GatewayConfig = { it },
         isEditing: (String) -> Boolean = { false }, power: StreamPower = StreamPower { AutoCloseable {} },
-        generationReply: ((String) -> Pair<Int, String>)? = null, test: suspend (Fixture) -> Unit) {
+        benefitTierReply: () -> Pair<Int, String> = { 200 to "[0]" },
+        benefitTierSetCookie: () -> String? = { null },
+        onAfterFirstGenerationAttempt: (((String, String) -> Unit) -> Unit)? = null,
+        onGenerationExchange: ((com.sun.net.httpserver.HttpExchange) -> Boolean)? = null,
+        generationReply: ((String) -> Pair<Int, String>)? = null, onGenerationTierHeader: (String?) -> Unit = {},
+        test: suspend (Fixture) -> Unit) {
         val root = Files.createTempDirectory("android-gateway-test").toFile()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val port = ServerSocket(0).use { it.localPort }
         val remote = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val calls = AtomicInteger()
+        val dynamicCookies = java.util.concurrent.ConcurrentHashMap<String, String>()
+        fun setDynamicCookie(accountId: String, setCookieHeader: String) {
+            val pair = setCookieHeader.substringBefore(';').trim()
+            if (pair.isNotEmpty()) dynamicCookies[accountId] = pair
+        }
         remote.createContext("/") { exchange ->
             val request = exchange.requestBody.bufferedReader().use { it.readText() }
+            if (exchange.requestURI.path != "/GetAiStudioBenefitTier" && exchange.requestURI.path != "/ListModels" && onGenerationExchange != null) {
+                calls.incrementAndGet()
+                if (onGenerationExchange(exchange)) return@createContext
+            }
             val (code, response) = when (exchange.requestURI.path) {
-                "/GetAiStudioBenefitTier" -> 200 to "[0]"
+                "/GetAiStudioBenefitTier" -> {
+                    benefitTierSetCookie()?.let { exchange.responseHeaders.add("Set-Cookie", it) }
+                    benefitTierReply()
+                }
                 "/ListModels" -> 200 to wireList(wireList(wire(0 to value("models/gemini-4-neon"), 3 to value("Neon"), 6 to value(65_536),
                     7 to wireList(value("generateContent")), 64 to wireList(value(1), value(91)), 85 to value(1_048_576)))).toString()
                 else -> {
-                    calls.incrementAndGet()
-                    generationReply?.invoke(exchange.requestHeaders.getFirst("Cookie").orEmpty()) ?: when {
+                    val callNum = calls.incrementAndGet()
+                    onGenerationTierHeader(exchange.requestHeaders.getFirst("x-aistudio-g1-tier"))
+                    val reply = generationReply?.invoke(exchange.requestHeaders.getFirst("Cookie").orEmpty()) ?: when {
                         exchange.requestHeaders.getFirst("Cookie")?.contains("limited") == true ->
                             429 to """{"error":{"message":"You've reached your usage limit for this model (resets in 10 hours)."}}"""
                         continueGeneration && parseJson(request).at(16).text == null ->
@@ -466,6 +746,8 @@ class LocalGatewayTest {
                         continueGeneration -> 200 to batch(frame("second round", 1, Usage(18, 4, 3, 1, 0, 23)))
                         else -> 200 to batch(frame(generationOutput, 1, Usage(13, 4, 2, 1, 0, 18)))
                     }
+                    if (callNum >= 1) onAfterFirstGenerationAttempt?.invoke(::setDynamicCookie)
+                    reply
                 }
             }
             val bytes = response.toByteArray()
@@ -480,12 +762,17 @@ class LocalGatewayTest {
         val invocations = InvocationStore(root.resolve("invocations")) { state.snapshot.config }
         val signer = object : AccountSigner {
             override fun isEditing(accountId: String): Boolean = isEditing.invoke(accountId)
-            override suspend fun material(account: Account) = SessionMaterial("SAPISID=fixture-${account.label}", "", 0, "FixtureBrowser/1.0", "fixture-key")
+            override suspend fun material(account: Account): SessionMaterial {
+                val extra = dynamicCookies[account.id]?.let { "; $it" }.orEmpty()
+                return SessionMaterial("SAPISID=fixture-${account.label}$extra", "", 0, "FixtureBrowser/1.0", "fixture-key")
+            }
             override suspend fun sign(account: Account, digest: String, reload: Boolean, promptSample: String): SignedRequest {
                 beforeSign()
                 return SignedRequest("!fixture-proof", material(account))
             }
-            override suspend fun acceptCookies(account: Account, url: String, headers: List<String>) = Unit
+            override suspend fun acceptCookies(account: Account, url: String, headers: List<String>) {
+                headers.lastOrNull()?.let { setDynamicCookie(account.id, it) }
+            }
         }
         val upstream = PlaygroundClient(state, signer, logs, captures, "http://127.0.0.1:${remote.address.port}")
         val gateway = LocalGateway(state, upstream, invocations, logs, captures, power)

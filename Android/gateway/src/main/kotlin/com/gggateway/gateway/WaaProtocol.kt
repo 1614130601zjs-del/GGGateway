@@ -285,7 +285,9 @@ object WaaProtocol {
 
     fun authUserInUrl(url: String): Int? {
         val path = url.toHttpUrlOrNull()?.encodedPath ?: return null
-        return authUserPathRegex.find(path)?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it >= 0 }
+        authUserPathRegex.find(path)?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it >= 0 }?.let { return it }
+        if (path == "/prompts" || path.startsWith("/prompts/")) return 0
+        return null
     }
 
     fun isGoogleAccountsHost(host: String): Boolean {
@@ -802,7 +804,11 @@ class WaaNetworkClient(
         return when (failure.kind) {
             UpstreamFailureKind.REGION -> WaaFailure.RegionUnsupported(failure.message.orEmpty())
             UpstreamFailureKind.VERIFICATION -> WaaFailure.VerificationRequired(failure.message.orEmpty())
-            UpstreamFailureKind.AUTH -> WaaFailure.AuthRequired(failure.message.orEmpty())
+            UpstreamFailureKind.AUTH -> if (statusCode == 401) {
+                WaaFailure.AuthRequired(failure.message.orEmpty())
+            } else {
+                WaaFailure.HttpFailure(endpoint, statusCode, failure.message.orEmpty())
+            }
             else -> WaaFailure.HttpFailure(endpoint, statusCode, failure.message.orEmpty())
         }
     }

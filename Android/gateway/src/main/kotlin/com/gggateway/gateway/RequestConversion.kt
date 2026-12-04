@@ -37,9 +37,12 @@ internal object RequestConversion {
         val config = converted["generationConfig"].fields.toMutableMap()
         config.remove("presencePenalty")
         config.remove("frequencyPenalty")
-        val thinking = config["thinkingConfig"].fields.toMutableMap()
+        val thinking = (config.remove("thinkingConfig").present ?: config.remove("thinking_config")).fields.toMutableMap()
         if (thinking["includeThoughts"].boolean == null) thinking["includeThoughts"] = requireNotNull(value(true))
-        val requestedLevel = thinking.remove("thinkingLevel").text?.trim()?.uppercase()
+        val requestedLevel = (thinking.remove("thinkingLevel").text ?: thinking.remove("thinking_level").text)?.trim()?.uppercase()
+        thinking.remove("thinking_budget")?.integer?.let {
+            if (thinking["thinkingBudget"] == null) thinking["thinkingBudget"] = requireNotNull(value(it))
+        }
         val budget = thinking["thinkingBudget"].integer
         val level = spec.thinking ?: requestedLevel
         if (requestedLevel == "NONE" || budget == 0) {
@@ -187,6 +190,7 @@ internal object RequestConversion {
             return objectOf("includeThoughts" to value(include ?: true), "thinkingBudget" to value(legacyThinkingBudget(normalized)))
         }
 
+        val hasThinkingObject = explicit is JsonObject
         return when {
             type == "disabled" -> control("none")
             type == "enabled" -> {
@@ -198,6 +202,7 @@ internal object RequestConversion {
                 }
             }
             type == "adaptive" -> control(effort ?: "high")
+            hasThinkingObject -> objectOf("includeThoughts" to value(include ?: true))
             level != null -> control(level)
             budget != null -> objectOf("includeThoughts" to value(include ?: (budget != 0)), "thinkingBudget" to value(budget))
             effort != null -> control(effort)

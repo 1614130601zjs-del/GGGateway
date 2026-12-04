@@ -217,7 +217,7 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
         }
 
         fun merge(accounts: List<Account>): Catalog {
-            val loggedIn = accounts.filter { it.enabled && it.signedIn }
+            val loggedIn = accounts.filter { it.enabled && it.signedIn && !it.loginRequired }
             val defaults = loggedIn.none { account ->
                 account.models.orEmpty().any { it.name.matches(validId) && !isExcludedAlias(it.name) }
             }

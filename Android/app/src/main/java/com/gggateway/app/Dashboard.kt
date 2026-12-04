@@ -879,8 +879,10 @@ internal fun CatalogToolbar(accounts: List<Account>, phase: GatewayPhase) {
 }
 
 @Composable
-internal fun ModelDirectory(nav: BridgeNavigation, accounts: List<Account>, phase: GatewayPhase, toggle: () -> Unit) {
+internal fun ModelDirectory(runtime: BridgeRuntime, nav: BridgeNavigation, accounts: List<Account>, phase: GatewayPhase, toggle: () -> Unit) {
     if (phase != GatewayPhase.RUNNING) {
+        val needsRecovery by runtime.settingsRecoveryRequired.collectAsStateWithLifecycle()
+        val webViewIssue by runtime.webViewSupportIssue.collectAsStateWithLifecycle()
         Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally) {
             if (phase == GatewayPhase.STARTING) {
@@ -894,6 +896,7 @@ internal fun ModelDirectory(nav: BridgeNavigation, accounts: List<Account>, phas
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                 FilledTonalButton(
                     onClick = toggle,
+                    enabled = !needsRecovery && webViewIssue == null,
                     modifier = Modifier.padding(top = 4.dp).widthIn(min = 188.dp).heightIn(min = 48.dp),
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.filledTonalButtonColors(

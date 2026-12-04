@@ -4,6 +4,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import java.nio.file.Files
 import java.time.Instant
 import java.time.ZoneId
 import kotlin.test.Test
@@ -329,6 +330,24 @@ class ProtocolTest {
         assertEquals(UpstreamFailureKind.AUTH, UpstreamFailure(403, "The caller does not have permission").kind)
     }
 
+    @Test fun sessionMaterialNormalizesG1TierAcrossModes() {
+        val withCapturedUltra = SessionMaterial(
+            upstreamCookies = "SAPISID=fixture",
+            studioCookies = "SAPISID=fixture",
+            authUser = 0,
+            userAgent = BrowserUserAgent.FALLBACK,
+            apiKey = "fixture-key",
+            templateHeaders = mapOf("X-AIStudio-G1-Tier" to "tier2"),
+        )
+        assertEquals("TIER2", withCapturedUltra.headers(accountTier = AccountTier.UNKNOWN)["x-aistudio-g1-tier"])
+        assertEquals("TIER1", withCapturedUltra.headers(accountTier = AccountTier.PRO)["x-aistudio-g1-tier"])
+        assertNull(withCapturedUltra.headers(accountTier = AccountTier.FREE)["x-aistudio-g1-tier"])
+        assertNull(withCapturedUltra.headers(accountTier = AccountTier.ULTRA, includeTier = false)["x-aistudio-g1-tier"])
+
+        val withCapturedTier0 = withCapturedUltra.copy(templateHeaders = mapOf("X-AIStudio-G1-Tier" to "TIER0"))
+        assertNull(withCapturedTier0.headers(accountTier = AccountTier.UNKNOWN)["x-aistudio-g1-tier"])
+    }
+
     @Test fun modelListsUseSameCatalogAndRejectUnsupportedSuffixes() {
         val account = Account(label = "测试", signedIn = true, models = listOf(model("gemini-4-carbon"), model("gemini-4-neon")))
         val catalog = Catalog.merge(listOf(account))
@@ -529,6 +548,151 @@ class ProtocolTest {
         assertEquals(null, transientRouting404.cooldown("gemma-4-26b-a4b-it", now = nowMs))
         val realModel404 = UpstreamFailure(404, """{"error":{"code":404,"message":"models/gemini-2.5-flash is not found.","status":"NOT_FOUND"}}""")
         assertEquals(UpstreamFailureKind.OTHER, realModel404.kind)
+    }
+
+    @Test fun catalogExcludesReloginAccountsAndUnknownThinkingTypeDoesNotFallThrough() {
+        val expiredPro = Account(
+            id = "expired",
+            signedIn = true,
+            loginRequired = true,
+            tier = AccountTier.PRO,
+            models = listOf(CatalogModel("gemini-4-argon", minimumTier = AccountTier.PRO)),
+        )
+        val healthyFree = Account(
+            id = "free",
+            signedIn = true,
+            tier = AccountTier.FREE,
+            models = listOf(
+                CatalogModel("gemini-4-argon", minimumTier = AccountTier.PRO),
+                CatalogModel("gemini-4-hydrogen", thinkingLevels = listOf("MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH")),
+            ),
+        )
+        val merged = Catalog.merge(listOf(expiredPro, healthyFree))
+        assertEquals(listOf("pg-gemini-4-hydrogen"), merged.models.map { it.id })
+
+        // Unknown thinking.type does not fall through to reasoning_effort.
+        val baseSpec = assertNotNull(merged.resolve("pg-gemini-4-hydrogen"))
+        val unknownType = parseJson(
+            """{"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"custom_future"},"reasoning_effort":"low"}""",
+        ) as JsonObject
+        val unknownConverted = RequestConversion.gemini(ApiProtocol.OPENAI, unknownType, baseSpec, ThoughtSignatures())
+        assertNull(unknownConverted["generationConfig"]["thinkingConfig"]["thinkingLevel"].present)
+    }
+
+    @Test fun traceTracksStreamTtftAndDeduplicatedToolCountsAndEvents() = runBlocking {
+        val frame1 = wire(
+            1 to wireList(wire(0 to wireList(value("https://a.example"), value("A")))),
+            2 to wireList(wire(0 to wireList(value(0), value(0), value(5), value("hello")), 1 to wireList(value(0)))),
+        )
+        val dir = Files.createTempDirectory("trace-parity-test").toFile()
+        try {
+            val store = InvocationStore(dir) { GatewayConfig() }
+            var nowMs = 20L
+            val trace = InvocationTrace(store, InvocationRecord(delivery = Delivery.SSE.label)) { nowMs }
+            // Signature-only empty chunk must not trigger TTFT prematurely.
+            trace.observe(GenerationChunk(parts = listOf(objectOf("thoughtSignature" to value("sig-1")))))
+            assertNull(trace.record.ttftMs)
+
+            nowMs = 50L
+            val toolChunk = GenerationChunk(
+                parts = listOf(
+                    objectOf("functionCall" to objectOf("name" to value("search"), "id" to value("call-1"))),
+                    objectOf("functionCall" to objectOf("name" to value("search"), "id" to value("call-2"))),
+                    objectOf("functionCall" to objectOf("name" to value("search"), "id" to value("call-1"))),
+                ),
+                grounding = frame1,
+            )
+            trace.observe(toolChunk)
+            assertEquals(50L, trace.record.ttftMs)
+            assertEquals(listOf("search"), trace.record.tools)
+            assertEquals(2, trace.record.toolCallCount)
+            assertEquals(1, trace.record.groundingSources)
+            assertTrue(trace.record.events.any { it.title == "收到首包" })
+            assertEquals(2, trace.record.events.count { it.title == "工具调用" })
+            assertTrue(trace.record.events.any { it.title == "搜索来源" })
+
+            // Streaming OpenAI with capture=false preserves signed boundaries across multiple visible text segments.
+            val spec = ModelSpec("pg-gemini-4-neon", CatalogModel("gemini-4-neon"))
+            val conversion = ResponseConversion(
+                protocol = ApiProtocol.OPENAI,
+                spec = spec,
+                stream = true,
+                includeUsage = false,
+                includeGrounding = true,
+                capture = false,
+                signatures = ThoughtSignatures(),
+            )
+            val emitted = mutableListOf<JsonElement>()
+            conversion.accept(
+                GenerationChunk(
+                    parts = listOf(
+                        objectOf("text" to value("x".repeat(3_000_000)), "thought" to value(true), "thoughtSignature" to value("s".repeat(50_000))),
+                    ),
+                ),
+            ) { emitted += it.body }
+            conversion.accept(
+                GenerationChunk(
+                    parts = listOf(
+                        objectOf("text" to value("First. "), "thoughtSignature" to value("s".repeat(50_000))),
+                    ),
+                ),
+            ) { emitted += it.body }
+            val twoPartGrounding = wire(
+                1 to wireList(wire(0 to wireList(value("https://cite.example"), value("Cite")))),
+                // partIndex = 2: [0]=thought, [1]="First. ", [2]="Second cited."
+                2 to wireList(wire(0 to wireList(value(2), value(7), value(12), value("cited")), 1 to wireList(value(0)))),
+            )
+            conversion.accept(
+                GenerationChunk(
+                    parts = listOf(
+                        objectOf("text" to value("Second cited."), "thoughtSignature" to value("s".repeat(50_000))),
+                    ),
+                    finish = "STOP",
+                    grounding = twoPartGrounding,
+                ),
+            ) { emitted += it.body }
+            conversion.finish { emitted += it.body }
+            val annotationChunks = emitted.mapNotNull { chunk ->
+                chunk["choices"].at(0)["delta"]["annotations"] as? JsonArray
+            }
+            assertEquals(1, annotationChunks.size)
+            val cite = annotationChunks.single().single()["url_citation"]
+            assertEquals("https://cite.example", cite["url"].text)
+            assertEquals(14, cite["start_index"].integer)
+            assertEquals(19, cite["end_index"].integer)
+
+            store.finish(
+                InvocationRecord(
+                    id = "hist-1",
+                    accountId = "old-acc",
+                    accountLabel = "旧账号",
+                    upstreamModel = "gemini-custom-old",
+                    status = InvocationStatus.SUCCESS,
+                ),
+            )
+            val histOpts1 = store.historicalFilterOptions()
+            assertEquals("旧账号", histOpts1.accountLabels["old-acc"])
+            assertTrue("gemini-custom-old" in histOpts1.models)
+
+            // Incremental O(1) cache update on finish() updates renamed label & adds new model, and clearCompleted() resets cache.
+            store.finish(
+                InvocationRecord(
+                    id = "hist-2",
+                    accountId = "old-acc",
+                    accountLabel = "新名称",
+                    upstreamModel = "gemini-custom-new",
+                    status = InvocationStatus.SUCCESS,
+                ),
+            )
+            val histOpts2 = store.historicalFilterOptions()
+            assertEquals("新名称", histOpts2.accountLabels["old-acc"])
+            assertTrue("gemini-custom-old" in histOpts2.models)
+            assertTrue("gemini-custom-new" in histOpts2.models)
+            store.clearCompleted()
+            assertTrue(store.historicalFilterOptions().models.isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test fun contentDigestMatchesOfficialPartSelection() {

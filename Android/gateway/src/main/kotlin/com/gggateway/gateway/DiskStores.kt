@@ -140,6 +140,7 @@ data class InvocationRecord(
     val totalTokens: Long? = null,
     val finishReason: String? = null,
     val tools: List<String> = emptyList(),
+    val toolCallCount: Int? = null,
     val groundingSources: Int = 0,
     val blocked: Boolean = false,
     val imageInput: Boolean = false,
@@ -232,6 +233,30 @@ data class InvocationCounts(val total: Int, val success: Int, val errors: Int, v
     }
 }
 
+data class HistoricalFilterOptions(
+    val accountLabels: Map<String, String> = emptyMap(),
+    val models: List<String> = emptyList(),
+) {
+    internal fun withNewestRecord(record: InvocationRecord): HistoricalFilterOptions {
+        val nextLabels = LinkedHashMap(accountLabels)
+        val nextModels = LinkedHashSet<String>(models.size + 4)
+        record.upstreamModel.ifBlank { record.model }.takeIf(String::isNotBlank)?.let(nextModels::add)
+        record.accountId?.takeIf(String::isNotBlank)?.let { id ->
+            val label = record.accountLabel.trim()
+            if (label.isNotEmpty()) nextLabels[id] = label else nextLabels.putIfAbsent(id, "历史账号")
+        }
+        record.quotaAttempts?.forEach { att ->
+            if (att.accountId.isNotBlank()) {
+                val label = att.accountLabel.trim()
+                if (label.isNotEmpty()) nextLabels[att.accountId] = label else nextLabels.putIfAbsent(att.accountId, "历史账号")
+            }
+            att.upstreamModel.takeIf(String::isNotBlank)?.let(nextModels::add)
+        }
+        nextModels.addAll(models)
+        return HistoricalFilterOptions(accountLabels = nextLabels, models = nextModels.toList())
+    }
+}
+
 class InvocationStore(private val dir: File, private val config: () -> GatewayConfig) {
     companion object {
         const val STORAGE_LIMIT_MB = 100
@@ -251,6 +276,7 @@ class InvocationStore(private val dir: File, private val config: () -> GatewayCo
     private val recentOrder = compareBy<InvocationRecord> { it.startedAt }.thenBy { it.id }
     private var diskRecent: List<InvocationRecord>? = null
     private var diskRecentLimit = 0
+    private var cachedFilterOptions: HistoricalFilterOptions? = null
     private val recording = MutableStateFlow<Map<String, InvocationRecord>>(emptyMap())
     val visible = recording.asStateFlow()
     private val version = MutableStateFlow(0L)
@@ -267,9 +293,17 @@ class InvocationStore(private val dir: File, private val config: () -> GatewayCo
             val settings = config()
             val cutoff = QuotaDay.retentionStart(Instant.now(), settings.invocationDays)
             val cutoffTime = cutoff.toEpochMilli()
-            if (record.latestActivityAt >= cutoffTime) memory.addFirst(record)
-            memory.removeAll { it.latestActivityAt < cutoffTime }
-            while (memory.size > 2048) memory.removeLast()
+            var retainedRecord = record.latestActivityAt >= cutoffTime
+            if (retainedRecord) memory.addFirst(record)
+            val expiredInMemory = memory.removeAll { it.latestActivityAt < cutoffTime }
+            var evictedInMemory = false
+            while (memory.size > 2048) {
+                memory.removeLast()
+                evictedInMemory = true
+            }
+            if (!settings.retainInvocations && (expiredInMemory || evictedInMemory)) {
+                cachedFilterOptions = null
+            }
             recording.update { current ->
                 val active = current.values.filter { it.status == InvocationStatus.ACTIVE && it.id != record.id }
                 val completed = (listOf(record) + current.values.filter { it.status != InvocationStatus.ACTIVE && it.id != record.id })
@@ -279,17 +313,21 @@ class InvocationStore(private val dir: File, private val config: () -> GatewayCo
             if (settings.retainInvocations) {
                 runCatching {
                     val budgetBytes = settings.invocationLimitMB.coerceIn(1, 1024) * MEBIBYTE
-                    if (record.latestActivityAt >= cutoffTime) {
+                    if (retainedRecord) {
                         val line = gatewayJson.encodeToString(record)
                         if (line.toByteArray().size + 1L <= budgetBytes) {
                             appendEncoded(record, line)
                         } else {
+                            retainedRecord = false
                             memory.removeAll { it.id == record.id }
                             recording.update { rows -> rows - record.id }
                         }
                     }
                     pruneDiskLocked(QuotaDay.key(cutoff))
                 }
+            }
+            if (retainedRecord) {
+                cachedFilterOptions = cachedFilterOptions?.withNewestRecord(record)
             }
             version.update { it + 1 }
         }
@@ -328,12 +366,49 @@ class InvocationStore(private val dir: File, private val config: () -> GatewayCo
         }
     }
 
+    suspend fun historicalFilterOptions(): HistoricalFilterOptions = withContext(Dispatchers.IO) {
+        val context = currentCoroutineContext()
+        synchronized(lock) {
+            cachedFilterOptions?.let { return@synchronized it }
+            val labels = linkedMapOf<String, String>()
+            val models = linkedSetOf<String>()
+            fun collect(record: InvocationRecord) {
+                record.accountId?.takeIf(String::isNotBlank)?.let { id ->
+                    labels.putIfAbsent(id, record.accountLabel.ifBlank { "历史账号" })
+                }
+                record.upstreamModel.ifBlank { record.model }.takeIf(String::isNotBlank)?.let(models::add)
+                record.quotaAttempts?.forEach { att ->
+                    if (att.accountId.isNotBlank()) {
+                        labels.putIfAbsent(att.accountId, att.accountLabel.ifBlank { "历史账号" })
+                    }
+                    att.upstreamModel.takeIf(String::isNotBlank)?.let(models::add)
+                }
+            }
+            for (record in memory) {
+                context.ensureActive()
+                collect(record)
+            }
+            for (segment in segments().asReversed()) {
+                val summaries = segmentCache(segment)?.summaries ?: continue
+                for (record in summaries.asReversed()) {
+                    context.ensureActive()
+                    collect(record)
+                }
+            }
+            HistoricalFilterOptions(accountLabels = labels, models = models.toList()).also {
+                cachedFilterOptions = it
+            }
+        }
+    }
+
     suspend fun prune(at: Instant = Instant.now()) = withContext(Dispatchers.IO) {
         synchronized(lock) {
             val cutoff = QuotaDay.retentionStart(at, config().invocationDays)
             val cutoffTime = cutoff.toEpochMilli()
             pruneDiskLocked(QuotaDay.key(cutoff))
-            memory.removeAll { it.latestActivityAt < cutoffTime }
+            if (memory.removeAll { it.latestActivityAt < cutoffTime }) {
+                cachedFilterOptions = null
+            }
             recording.update { records -> records.filterValues { it.status == InvocationStatus.ACTIVE || it.latestActivityAt >= cutoffTime } }
             version.update { it + 1 }
         }
@@ -345,6 +420,7 @@ class InvocationStore(private val dir: File, private val config: () -> GatewayCo
             memory.clear()
             checkedSegments.clear()
             diskRecent = null
+            cachedFilterOptions = null
             storage.value = remaining.sumOf { it.length() }
             storedCount.value = remaining.sumOf { segmentCache(it)?.count ?: 0 }
             recording.update { rows -> rows.filterValues { it.status == InvocationStatus.ACTIVE } }
@@ -461,6 +537,7 @@ class InvocationStore(private val dir: File, private val config: () -> GatewayCo
                     cachedSummaries?.forEach { evictedIds.add(it.id) }
                     checkedSegments.remove(segment)
                     diskRecent = null
+                    cachedFilterOptions = null
                 } else if (segment.exists()) {
                     retainedBytes += size
                     retainedCount += (stats ?: segmentCache(segment))?.count ?: 0

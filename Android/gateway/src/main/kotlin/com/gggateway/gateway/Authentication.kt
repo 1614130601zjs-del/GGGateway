@@ -166,16 +166,32 @@ data class SessionMaterial(
         return Triple(base, firstParty ?: base, thirdParty ?: base)
     }
 
-    internal fun headers(clock: Instant = Instant.now()): Map<String, String> {
+    internal fun headers(
+        clock: Instant = Instant.now(),
+        accountTier: AccountTier = AccountTier.UNKNOWN,
+        includeTier: Boolean = true,
+    ): Map<String, String> {
         val authorization = computeSapisidAuthorization(cookies, clock) ?: throw GatewayFailure(401, "Google 账号尚未登录")
         val primary = Locale.getDefault().toLanguageTag()
         return buildMap {
             for ((key, header) in templateHeaders) {
                 val name = key.lowercase()
                 if (!name.all { it in 'a'..'z' || it in '0'..'9' || it == '-' }) continue
-                if (name in setOf("x-user-agent", "accept", "accept-language", "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site", "x-aistudio-visit-id") ||
+                if (name in setOf("x-user-agent", "accept", "accept-language", "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site", "x-aistudio-visit-id", "x-aistudio-g1-tier") ||
                     name.startsWith("x-goog-ext-") || name == "x-goog-encode-response-if-executable") {
                     asciiHeader(header).takeIf(String::isNotEmpty)?.let { put(name, it) }
+                }
+            }
+            if (!includeTier) {
+                remove("x-aistudio-g1-tier")
+            } else {
+                when (accountTier) {
+                    AccountTier.PRO, AccountTier.ULTRA -> put("x-aistudio-g1-tier", requireNotNull(accountTier.headerValue))
+                    AccountTier.FREE -> remove("x-aistudio-g1-tier")
+                    AccountTier.UNKNOWN -> {
+                        val capturedTier = AccountTier.fromHeader(get("x-aistudio-g1-tier")).headerValue
+                        if (capturedTier != null) put("x-aistudio-g1-tier", capturedTier) else remove("x-aistudio-g1-tier")
+                    }
                 }
             }
             put("content-type", "application/json+protobuf")

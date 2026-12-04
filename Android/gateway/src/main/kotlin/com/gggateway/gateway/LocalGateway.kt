@@ -9,6 +9,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.call
+import io.ktor.server.application.serverConfig
 import io.ktor.server.cio.CIO
 import io.ktor.server.cio.CIOApplicationEngine
 import io.ktor.server.engine.EmbeddedServer
@@ -25,6 +26,7 @@ import io.ktor.utils.io.jvm.javaio.toOutputStream
 import io.ktor.utils.io.readAvailable
 import io.ktor.utils.io.writeStringUtf8
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -156,21 +158,30 @@ class LocalGateway(
     }
 
     private suspend fun open(address: String, port: Int, id: Long) {
-        val server = embeddedServer(CIO, configure = {
+        val listenerConfig = serverConfig {
+            // CIO reports bind failures to start() and also throws them from its server coroutine.
+            parentCoroutineContext = CoroutineExceptionHandler { _, error ->
+                if (!error.isBindException()) {
+                    logs.log("HTTP", "监听 $address:$port 异常：${error.message ?: error.javaClass.simpleName}", LogLevel.ERROR)
+                }
+            }
+            module {
+                intercept(ApplicationCallPipeline.Call) {
+                    val job = currentCoroutineContext().job
+                    val accepted = synchronized(requests) { id == generation && requests.add(job) }
+                    if (accepted) try {
+                        route(call, port, id)
+                    } finally {
+                        synchronized(requests) { requests.remove(job) }
+                    }
+                    finish()
+                }
+            }
+        }
+        val server = embeddedServer(CIO, listenerConfig) {
             connector { host = address; this.port = port }
             reuseAddress = true
             connectionIdleTimeoutSeconds = 1_830
-        }) {
-            intercept(ApplicationCallPipeline.Call) {
-                val job = currentCoroutineContext().job
-                val accepted = synchronized(requests) { id == generation && requests.add(job) }
-                if (accepted) try {
-                    route(call, port, id)
-                } finally {
-                    synchronized(requests) { requests.remove(job) }
-                }
-                finish()
-            }
         }
         try {
             withContext(Dispatchers.IO) {
@@ -180,6 +191,12 @@ class LocalGateway(
             listeners.add(server)
         } catch (error: Exception) {
             withContext(NonCancellable + Dispatchers.IO) { server.stop(0, 500) }
+            if (error is CancellationException) {
+                currentCoroutineContext().ensureActive()
+                val cause = generateSequence(error.cause) { it.cause }.take(8)
+                    .firstOrNull { it is Exception && it !is CancellationException }
+                throw (cause as? Exception ?: IOException("无法监听 $address:$port", error))
+            }
             throw error
         }
     }

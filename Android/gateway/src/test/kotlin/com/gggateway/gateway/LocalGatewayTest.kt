@@ -24,10 +24,13 @@ import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class LocalGatewayTest {
@@ -132,6 +135,33 @@ class LocalGatewayTest {
             assertTrue(ipv6ByLiteral == null || ipv6ByLiteral == 403)
             val ipv6ByLocalhost = runCatching { service.requestStatusWithHost("/v1/models", "localhost:${service.port}", connectHost = "::1") }.getOrNull()
             assertTrue(ipv6ByLocalhost == null || ipv6ByLocalhost == 403)
+        }
+    }
+
+    @Test fun occupiedLanPortFailsStartupWithoutAnUncaughtException() = runBlocking {
+        fixture(emptyList(), settings = { it.copy(allowLan = true) }) { service ->
+            service.gateway.stop()
+            val uncaught = AtomicReference<Throwable>()
+            val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { _, error -> uncaught.compareAndSet(null, error) }
+            try {
+                val conflictPort = ServerSocket().use { occupied ->
+                    occupied.bind(InetSocketAddress("127.0.0.1", 0))
+                    val bound = occupied.localPort
+                    service.state.update { it.copy(config = it.config.copy(port = bound)) }
+                    assertFailsWith<BindException> { service.gateway.start() }
+                    bound
+                }
+                assertNull(uncaught.get())
+                assertEquals(GatewayPhase.STOPPED, service.gateway.phase.value)
+                assertNull(service.gateway.boundPort)
+                service.gateway.start()
+                assertEquals(conflictPort, service.gateway.boundPort)
+                assertEquals(200, service.request("/v1/models").statusCode())
+            } finally {
+                Thread.setDefaultUncaughtExceptionHandler(previousHandler)
+            }
+            assertNull(uncaught.get())
         }
     }
 

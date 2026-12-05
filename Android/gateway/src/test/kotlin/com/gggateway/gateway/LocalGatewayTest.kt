@@ -646,6 +646,150 @@ class LocalGatewayTest {
         }
     }
 
+    @Test fun streamingClientCloseAfterTerminalFrameStillCompletesAs200() = runBlocking {
+        // 1) OpenAI SSE keep-alive client sends TCP RST right after finish_reason:"stop" (before usage/[DONE]/0\r\n\r\n).
+        fixture(listOf(Account(label = "openai-stop-rst", signedIn = true)), generationOutput = "ok") { service ->
+            val body = """{"model":"pg-gemini-4-neon","messages":[{"role":"user","content":"hi"}],"stream":true}"""
+            Socket("127.0.0.1", service.port).use { peer ->
+                peer.soTimeout = 5_000
+                service.sendRaw(
+                    peer,
+                    "POST",
+                    "/v1/chat/completions",
+                    listOf("Content-Type: application/json", "Content-Length: ${body.length}", "Connection: keep-alive"),
+                    body,
+                )
+                val reader = peer.getInputStream().bufferedReader()
+                var sawStop = false
+                while (!sawStop) {
+                    val line = reader.readLine() ?: break
+                    if ("\"finish_reason\":\"stop\"" in line) sawStop = true
+                }
+                assertTrue(sawStop, "Expected finish_reason stop frame")
+                peer.setSoLinger(true, 0)
+            }
+            val settled = withTimeout(2_000) {
+                service.invocations.visible.first {
+                    it.isNotEmpty() && it.values.none { row -> row.status == InvocationStatus.ACTIVE }
+                }
+            }
+            val record = settled.values.single()
+            assertEquals(200, record.httpStatus, "Unexpected error=${record.error}")
+            assertEquals(InvocationStatus.SUCCESS, record.status)
+            assertEquals("stop", record.clientFinishReason)
+        }
+
+        // 2) OpenAI SSE client closes right after data: [DONE] without draining chunked 0\r\n\r\n.
+        fixture(listOf(Account(label = "openai-done-close", signedIn = true)), generationOutput = "ok") { service ->
+            Socket("127.0.0.1", service.port).use { peer ->
+                peer.soTimeout = 5_000
+                service.sendChat(peer, stream = true)
+                val reader = peer.getInputStream().bufferedReader()
+                var sawDone = false
+                while (!sawDone) {
+                    val line = reader.readLine() ?: break
+                    if (line == "data: [DONE]") sawDone = true
+                }
+                assertTrue(sawDone, "Expected [DONE] frame")
+            }
+            val settled = withTimeout(2_000) {
+                service.invocations.visible.first {
+                    it.isNotEmpty() && it.values.none { row -> row.status == InvocationStatus.ACTIVE }
+                }
+            }
+            val record = settled.values.single()
+            assertEquals(200, record.httpStatus, "Unexpected error=${record.error}")
+            assertEquals(InvocationStatus.SUCCESS, record.status)
+        }
+
+        // 3) Gemini SSE client closes right after finishReason:"STOP" while upstream hangs before EOF:
+        //    must cancel hanging upstream immediately AND still settle as 200 SUCCESS.
+        val releaseUpstreamEof = CountDownLatch(1)
+        try {
+            fixture(
+                listOf(Account(label = "gemini-stop-close", signedIn = true)),
+                onGenerationExchange = { exchange ->
+                    exchange.sendResponseHeaders(200, 0)
+                    runCatching {
+                        val out = exchange.responseBody
+                        val terminalFrame = ")]}'\n[[" + frame("short reply", 1, Usage(5, 3, 0, 0, 0, 8)).toString()
+                        out.write(terminalFrame.toByteArray())
+                        out.flush()
+                        releaseUpstreamEof.await(10, TimeUnit.SECONDS)
+                        out.write("]]".toByteArray())
+                        out.flush()
+                        out.close()
+                    }
+                    true
+                },
+            ) { service ->
+                val body = """{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"""
+                Socket("127.0.0.1", service.port).use { peer ->
+                    peer.soTimeout = 5_000
+                    service.sendRaw(
+                        peer,
+                        "POST",
+                        "/v1beta/models/pg-gemini-4-neon:streamGenerateContent?alt=sse",
+                        listOf("Content-Type: application/json", "Content-Length: ${body.length}", "Connection: close"),
+                        body,
+                    )
+                    val reader = peer.getInputStream().bufferedReader()
+                    var sawStop = false
+                    while (!sawStop) {
+                        val line = reader.readLine() ?: break
+                        if ("\"finishReason\":\"STOP\"" in line) sawStop = true
+                    }
+                    assertTrue(sawStop, "Expected Gemini finishReason STOP frame")
+                }
+                // Must settle BEFORE releaseUpstreamEof is released (proving hanging upstream was cancelled).
+                val settled = withTimeout(2_000) {
+                    service.invocations.visible.first {
+                        it.isNotEmpty() && it.values.none { row -> row.status == InvocationStatus.ACTIVE }
+                    }
+                }
+                val record = settled.values.single()
+                assertEquals(200, record.httpStatus, "Unexpected error=${record.error}")
+                assertEquals(InvocationStatus.SUCCESS, record.status)
+                assertEquals("STOP", record.clientFinishReason)
+                releaseUpstreamEof.countDown()
+            }
+        } finally {
+            releaseUpstreamEof.countDown()
+        }
+    }
+
+    @Test fun probeTierDetectsAndPersistsAccountTierWhileGatewayStopped() = runBlocking {
+        val account = Account(label = "offline-pro", signedIn = true, tier = AccountTier.UNKNOWN, loginRequired = true)
+        var editing = false
+        val tierCalls = AtomicInteger()
+        fixture(
+            listOf(account),
+            isEditing = { editing },
+            benefitTierReply = {
+                tierCalls.incrementAndGet()
+                200 to "[1]"
+            },
+        ) { service ->
+            service.gateway.stop()
+            assertFalse(service.gateway.upstream.enabled)
+            service.state.updateAccount(account.id) { it.copy(tier = AccountTier.UNKNOWN, loginRequired = true) }
+            tierCalls.set(0)
+
+            // Skips while credentials are being edited.
+            editing = true
+            assertEquals(AccountTier.UNKNOWN, service.gateway.upstream.probeTier(account.id))
+            assertEquals(0, tierCalls.get())
+            editing = false
+
+            // Detects and persists tier while gateway is stopped.
+            assertEquals(AccountTier.PRO, service.gateway.upstream.probeTier(account.id))
+            assertEquals(1, tierCalls.get())
+            val updated = service.state.account(account.id)
+            assertEquals(AccountTier.PRO, updated?.tier)
+            assertEquals(false, updated?.loginRequired)
+        }
+    }
+
     private class Fixture(val key: String, val upstreamRequests: AtomicInteger, val invocations: InvocationStore,
         val captures: RawTrafficStore, val gateway: LocalGateway, val state: GatewayState) {
         val port: Int get() = state.snapshot.config.port

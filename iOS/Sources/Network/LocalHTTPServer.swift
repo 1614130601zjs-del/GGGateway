@@ -518,8 +518,9 @@ final class LocalHTTPServer: ObservableObject {
     private nonisolated static func observePeerClosure(_ connection: NWConnection, watch: ClientDisconnectWatch?) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { _, _, isComplete, error in
             if error != nil {
-                _ = watch?.markPeerClosed()
-                connection.cancel()
+                if watch?.markPeerClosed() ?? true {
+                    connection.cancel()
+                }
             } else if isComplete {
                 if watch?.markPeerClosed() == true {
                     connection.cancel()
@@ -712,19 +713,26 @@ final class LocalHTTPServer: ObservableObject {
                     try await sendStreamHeaders(connection)
                     sseHeadersSent = true
                 }
+                var terminalDelivered = false
                 if let stop = converter.finish() {
                     try await sendGenerationFrame("data: \(stop.encodedString())\n\n", to: connection, capture: &responseCapture) {
                         stop.encodedString(pretty: true)
                     }
                     trace.setClientFinishReason(stop["choices"]?[0]?["finish_reason"]?.stringValue)
+                    terminalDelivered = true
                 }
-                if let trailingUsage = converter.trailingUsageChunkIfNeeded() {
-                    try await sendGenerationFrame("data: \(trailingUsage.encodedString())\n\n", to: connection, capture: &responseCapture) {
-                        trailingUsage.encodedString(pretty: true)
+                do {
+                    if let trailingUsage = converter.trailingUsageChunkIfNeeded() {
+                        try await sendGenerationFrame("data: \(trailingUsage.encodedString())\n\n", to: connection, capture: &responseCapture) {
+                            trailingUsage.encodedString(pretty: true)
+                        }
                     }
+                    try await sendGenerationFrame("data: [DONE]\n\n", to: connection, capture: &responseCapture)
+                    try await finishConnectionGracefully(connection, listenerID: listenerID)
+                } catch is CancellationError where terminalDelivered {
+                    guard !(await hasStopped(listenerID: listenerID)) else { throw CancellationError() }
+                    connection.cancel()
                 }
-                try await sendGenerationFrame("data: [DONE]\n\n", to: connection, capture: &responseCapture)
-                try await finishConnectionGracefully(connection)
                 await recordFinish(id: recID, status: .success, httpStatus: 200, error: nil)
 
                 let merged = responseCapture?.mergedUpstream(coalesceSignedTail: true)
@@ -759,7 +767,7 @@ final class LocalHTTPServer: ObservableObject {
                     requestedModel: spec.displayModel,
                     upstreamModel: spec.upstreamModel
                 )
-                try await writeJSON(connection, status: 200, value: openAIResp)
+                try await writeJSON(connection, status: 200, value: openAIResp, listenerID: listenerID)
                 trace.setClientFinishReason(openAIResp["choices"]?[0]?["finish_reason"]?.stringValue)
                 responseCapture?.replaceClientResponse(openAIResp.encodedString(pretty: true))
                 await recordFinish(id: recID, status: .success, httpStatus: 200, error: nil)
@@ -832,34 +840,57 @@ final class LocalHTTPServer: ObservableObject {
             )
             if isStream {
                 var grounding = GeminiGroundingMetadata()
-                for try await chunk in upstreamStream {
+                var terminalDelivered = false
+                var clientClosedAfterTerminal = false
+                do {
+                    for try await chunk in upstreamStream {
+                        try Task.checkCancellation()
+                        responseCapture?.appendUpstreamChunk(chunk, forMerge: true)
+                        let groundingDelta = chunk.groundingMetadata.flatMap { grounding.streamDelta(merging: $0) }
+                        let item = chunk.toGeminiJSONValue(grounding: groundingDelta)
+                        guard item.objectValue?.isEmpty == false else { continue }
+                        if !streamHeadersSent {
+                            try await sendStreamHeaders(connection, asSSE: sseFormat)
+                            streamHeadersSent = true
+                        }
+                        let encoded = item.encodedString()
+                        let frame = sseFormat ? "data: \(encoded)\n\n" : (beganJSONArray ? "," : "[") + encoded
+                        let isTerminalSSE = sseFormat
+                            && (!(item["candidates"]?[0]?["finishReason"]?.stringValue?.isEmpty ?? true)
+                                || !(item["promptFeedback"]?["blockReason"]?.stringValue?.isEmpty ?? true))
+                        if isTerminalSSE {
+                            // Pause watch strictly across the terminal flush so a loopback close cannot race before terminalDelivered is set.
+                            try Task.checkCancellation()
+                            ClientDisconnectWatch.current?.disarm()
+                        }
+                        try await sendGenerationFrame(frame, to: connection, capture: &responseCapture) {
+                            item.encodedString(pretty: true)
+                        }
+                        beganJSONArray = !sseFormat
+                        if isTerminalSSE {
+                            terminalDelivered = true
+                            // Re-arm immediately so a hanging upstream still cancels on peer close while preserving 200.
+                            try ClientDisconnectWatch.current?.arm(cancelling: connection)
+                        }
+                    }
+                    ClientDisconnectWatch.current?.disarm()
                     try Task.checkCancellation()
-                    responseCapture?.appendUpstreamChunk(chunk, forMerge: true)
-                    let groundingDelta = chunk.groundingMetadata.flatMap { grounding.streamDelta(merging: $0) }
-                    let item = chunk.toGeminiJSONValue(grounding: groundingDelta)
-                    guard item.objectValue?.isEmpty == false else { continue }
+                } catch is CancellationError where terminalDelivered {
+                    guard !(await hasStopped(listenerID: listenerID)) else { throw CancellationError() }
+                    connection.cancel()
+                    clientClosedAfterTerminal = true
+                }
+                if !clientClosedAfterTerminal {
                     if !streamHeadersSent {
                         try await sendStreamHeaders(connection, asSSE: sseFormat)
                         streamHeadersSent = true
                     }
-                    let encoded = item.encodedString()
-                    let frame = sseFormat ? "data: \(encoded)\n\n" : (beganJSONArray ? "," : "[") + encoded
-                    try await sendGenerationFrame(frame, to: connection, capture: &responseCapture) {
-                        item.encodedString(pretty: true)
+                    if !sseFormat {
+                        let end = beganJSONArray ? "]" : "[]"
+                        try await sendGenerationFrame(end, to: connection, capture: &responseCapture)
                     }
-                    beganJSONArray = !sseFormat
+                    try await finishConnectionGracefully(connection, listenerID: listenerID)
                 }
-                ClientDisconnectWatch.current?.disarm()
-                try Task.checkCancellation()
-                if !streamHeadersSent {
-                    try await sendStreamHeaders(connection, asSSE: sseFormat)
-                    streamHeadersSent = true
-                }
-                if !sseFormat {
-                    let end = beganJSONArray ? "]" : "[]"
-                    try await sendGenerationFrame(end, to: connection, capture: &responseCapture)
-                }
-                try await finishConnectionGracefully(connection)
                 await recordFinish(id: recID, status: .success, httpStatus: 200, error: nil)
                 let merged = responseCapture?.describe(
                     responseCapture?.mergedUpstream(), truncated: responseCapture?.mergeWasTruncated == true
@@ -881,7 +912,7 @@ final class LocalHTTPServer: ObservableObject {
                 ClientDisconnectWatch.current?.disarm()
                 try Task.checkCancellation()
                 let merged = MakerSuiteWireDecoder.mergeChunks(chunks)
-                try await writeJSON(connection, status: 200, value: merged)
+                try await writeJSON(connection, status: 200, value: merged, listenerID: listenerID)
                 responseCapture?.replaceClientResponse(merged.encodedString(pretty: true))
                 await recordFinish(id: recID, status: .success, httpStatus: 200, error: nil)
                 await saveChatCaptureIfNeeded(
@@ -1040,9 +1071,9 @@ final class LocalHTTPServer: ObservableObject {
                     for (index, frame) in streamFrames(encoded).enumerated() {
                         try await sendGenerationFrame(frame, to: connection, capture: &capture, captureChunk: index == 0 ? { encoded } : nil)
                     }
-                    try await finishConnectionGracefully(connection)
+                    try await finishConnectionGracefully(connection, listenerID: listenerID)
                 } else {
-                    try await writeJSON(connection, status: status, value: body, retryAfterSeconds: retryAfter)
+                    try await writeJSON(connection, status: status, value: body, retryAfterSeconds: retryAfter, listenerID: listenerID)
                     capture?.replaceClientResponse(body.encodedString())
                 }
                 let message = error.localizedDescription
@@ -1171,11 +1202,13 @@ final class LocalHTTPServer: ObservableObject {
         }
     }
 
-    private nonisolated func writeJSON(_ connection: NWConnection, status: Int, value: JSONValue, retryAfterSeconds: Int? = nil) async throws {
+    private nonisolated func writeJSON(
+        _ connection: NWConnection, status: Int, value: JSONValue, retryAfterSeconds: Int? = nil, listenerID: UUID? = nil
+    ) async throws {
         let data = (try? value.encodedData()) ?? Data("{}".utf8)
         try await writeResponse(
             connection, status: status, statusText: HTTPStatusText.reason(for: status), contentType: "application/json; charset=utf-8",
-            body: data, retryAfterSeconds: retryAfterSeconds
+            body: data, retryAfterSeconds: retryAfterSeconds, listenerID: listenerID
         )
     }
 
@@ -1195,7 +1228,7 @@ final class LocalHTTPServer: ObservableObject {
 
     private nonisolated func writeResponse(
         _ connection: NWConnection, status: Int, statusText: String, contentType: String,
-        body: Data, retryAfterSeconds: Int?
+        body: Data, retryAfterSeconds: Int?, listenerID: UUID? = nil
     ) async throws {
         let retryHeaders = retryAfterSeconds.map { "Retry-After: \($0)\r\n" } ?? ""
         let length = status == 204 ? "" : "Content-Length: \(body.count)\r\n"
@@ -1206,7 +1239,7 @@ final class LocalHTTPServer: ObservableObject {
             "Connection: close\r\n\r\n"
         try await sendBytes(connection, data: Data(header.utf8))
         if !body.isEmpty { try await sendBytes(connection, data: body) }
-        try await finishConnectionGracefully(connection)
+        try await finishConnectionGracefully(connection, listenerID: listenerID)
     }
 
     private nonisolated var corsHeaders: String {
@@ -1255,8 +1288,28 @@ final class LocalHTTPServer: ObservableObject {
         }
     }
 
-    private nonisolated func finishConnectionGracefully(_ connection: NWConnection) async throws {
-        try await sendBytes(connection, data: nil, final: true)
+    private nonisolated func finishConnectionGracefully(_ connection: NWConnection, listenerID: UUID? = nil) async throws {
+        if Task.isCancelled {
+            if let listenerID, await hasStopped(listenerID: listenerID) { throw CancellationError() }
+            if listenerID == nil { throw CancellationError() }
+            connection.cancel()
+            return
+        }
+        let reply = PendingCallback<Void>()
+        connection.send(
+            content: nil, contentContext: .finalMessage, isComplete: true,
+            completion: .contentProcessed { error in
+                if let error { reply.resolve(.failure(error)) }
+                else { reply.resolve(.success(())) }
+            }
+        )
+        do {
+            try await reply.value(deadline: .now + .seconds(5), timeoutError: CancellationError())
+        } catch {
+            if let listenerID, await hasStopped(listenerID: listenerID) { throw CancellationError() }
+            // All response bytes were already sent; tolerate peer-initiated close during FIN teardown.
+            connection.cancel()
+        }
     }
 }
 private enum HTTPStatusText {

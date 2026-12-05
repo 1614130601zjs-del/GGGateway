@@ -272,7 +272,20 @@ class BridgeRuntime(val context: Context) {
     }
 
     fun refreshAfterEdit(id: String) {
-        if (gateway.phase.value != GatewayPhase.RUNNING || state.snapshot.regionPause != null) return
+        if (state.snapshot.regionPause != null) return
+        if (gateway.phase.value != GatewayPhase.RUNNING) {
+            scope.launch {
+                if (state.snapshot.regionPause != null) return@launch
+                try {
+                    client.probeTier(id)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    logs.log("Upstream", "登录后检测账号等级失败：${error.message ?: error.javaClass.simpleName}", LogLevel.WARN)
+                }
+            }
+            return
+        }
         scope.launch(Dispatchers.Main.immediate) {
             if (state.snapshot.regionPause != null) return@launch
             state.account(id)?.let {

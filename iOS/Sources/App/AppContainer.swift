@@ -249,4 +249,13 @@ final class AppContainer: ObservableObject {
             logger.error("Session", "[\(name)] 刷新会话失败：\(error.localizedDescription)")
         }
     }
+
+    func refreshAfterCredentialUpdate(id accountID: UUID) {
+        guard pool.regionPauseMessage == nil, pool.profile(for: accountID) != nil else { return }
+        if server.isRunning {
+            Task { await refreshAccount(id: accountID, reloadPage: false) }
+        } else {
+            Task { _ = await upstream.fetchBenefitTier(for: accountID, allowWhenStopped: true) }
+        }
+    }
 }

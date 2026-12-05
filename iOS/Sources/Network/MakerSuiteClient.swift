@@ -263,14 +263,16 @@ final class MakerSuiteClient: @unchecked Sendable {
     }
 
     @MainActor
-    func fetchBenefitTier(for accountID: UUID, confirmingLogin: Bool = false) async -> AccountTier? {
-        guard pool.isNetworkingEnabled, pool.regionPauseMessage == nil, !Task.isCancelled else { return nil }
+    func fetchBenefitTier(for accountID: UUID, confirmingLogin: Bool = false, allowWhenStopped: Bool = false) async -> AccountTier? {
+        guard (allowWhenStopped || pool.isNetworkingEnabled), pool.regionPauseMessage == nil, !Task.isCancelled else { return nil }
         let callID = UUID()
         let handle = ActiveCallHandle()
         registerActiveCall(callID, handle: handle)
         defer { unregisterActiveCall(callID) }
         let task = Task {
-            await performFetchBenefitTier(for: accountID, callID: callID, confirmingLogin: confirmingLogin)
+            await performFetchBenefitTier(
+                for: accountID, callID: callID, confirmingLogin: confirmingLogin, allowWhenStopped: allowWhenStopped
+            )
         }
         handle.bindCancel { task.cancel() }
         return await withTaskCancellationHandler {
@@ -281,8 +283,10 @@ final class MakerSuiteClient: @unchecked Sendable {
     }
 
     @MainActor
-    private func performFetchBenefitTier(for accountID: UUID, callID: UUID, confirmingLogin: Bool) async -> AccountTier? {
-        guard !Task.isCancelled, pool.isNetworkingEnabled, pool.regionPauseMessage == nil,
+    private func performFetchBenefitTier(
+        for accountID: UUID, callID: UUID, confirmingLogin: Bool, allowWhenStopped: Bool
+    ) async -> AccountTier? {
+        guard !Task.isCancelled, (allowWhenStopped || pool.isNetworkingEnabled), pool.regionPauseMessage == nil,
               let profile = pool.profile(for: accountID), confirmingLogin || profile.hasUsableLogin,
               !pool.isEditingCredentials(for: accountID),
               let headers = buildHeaders(from: profile.session, for: Self.benefitTierURL) else {
@@ -341,7 +345,7 @@ final class MakerSuiteClient: @unchecked Sendable {
         let respHeaders = Self.extractStringHeaders(from: http)
         await pool.ingestSetCookieHeaders(
             respHeaders, for: accountID, revision: profile.modelCatalogRevision, url: Self.benefitTierURL,
-            authUserIndex: profile.session.authUserIndex
+            authUserIndex: profile.session.authUserIndex, allowWhenStopped: allowWhenStopped
         )
         guard http.statusCode == 200, !Task.isCancelled,
               pool.matchesSession(for: accountID, revision: profile.modelCatalogRevision, authUserIndex: profile.session.authUserIndex) else { return nil }

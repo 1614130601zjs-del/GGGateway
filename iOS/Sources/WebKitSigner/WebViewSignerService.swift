@@ -1205,9 +1205,10 @@ final class WebViewSignerPool: ObservableObject {
     }
 
     func ingestSetCookieHeaders(
-        _ headers: [String: String], for id: UUID, revision: UUID?, url: URL, authUserIndex: String? = nil
+        _ headers: [String: String], for id: UUID, revision: UUID?, url: URL, authUserIndex: String? = nil,
+        allowWhenStopped: Bool = false
     ) async {
-        guard isNetworkingEnabled, matchesSession(for: id, revision: revision, authUserIndex: authUserIndex),
+        guard (allowWhenStopped || isNetworkingEnabled), matchesSession(for: id, revision: revision, authUserIndex: authUserIndex),
               headers.keys.contains(where: { $0.caseInsensitiveCompare("Set-Cookie") == .orderedSame }) else { return }
         let parsed = HTTPCookie.cookies(withResponseHeaderFields: headers, for: url)
         guard !parsed.isEmpty else { return }
@@ -1215,7 +1216,8 @@ final class WebViewSignerPool: ObservableObject {
         do {
             try await cookieWriteQueue(for: id).run { [self] in
                 let isCurrent = {
-                    self.isNetworkingEnabled && self.matchesSession(for: id, revision: revision, authUserIndex: authUserIndex)
+                    (allowWhenStopped || self.isNetworkingEnabled)
+                        && self.matchesSession(for: id, revision: revision, authUserIndex: authUserIndex)
                 }
                 guard isCurrent() else { return }
                 let dataStore = dataStore(for: id)

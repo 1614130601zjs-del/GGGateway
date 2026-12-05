@@ -134,7 +134,17 @@ class AndroidSignerPool(
     override fun isEditing(accountId: String): Boolean = editing.containsKey(accountId)
 
     internal fun detectWebView() {
-        detectedSupport.value = runCatching { WebViewSupport.detect(app) }.getOrDefault(WebViewSupport())
+        val support = runCatching { WebViewSupport.detect(app) }.getOrDefault(WebViewSupport())
+        detectedSupport.value = support
+        if (support.available) {
+            val pkg = listOf(support.packageName, support.versionName).filter(String::isNotEmpty).joinToString("/")
+                .ifEmpty { "unknown" }
+            val chrome = support.chromiumVersion.ifEmpty { "unknown" }
+            logs.log(
+                "Session",
+                "WebView 已检测：$pkg · Chrome/$chrome · profiles=${support.profiles} · messages=${support.messages}",
+            )
+        }
     }
 
     fun supportIssue(): String? = detectedSupport.value?.signerIssue
@@ -253,8 +263,10 @@ class AndroidSignerPool(
         state.update { it.copy(pendingProfileDeletes = failed) }
     }
 
-    override suspend fun material(account: Account): SessionMaterial = onMain {
-        checkUsable(account)
+    override suspend fun material(account: Account): SessionMaterial = material(account, allowOffline = false)
+
+    override suspend fun material(account: Account, allowOffline: Boolean): SessionMaterial = onMain {
+        checkUsable(account, requireOnline = !allowOffline)
         val current = state.account(account.id) ?: account
         buildMaterial(current, pages[account.profileName]?.metadata)
     }
@@ -322,27 +334,31 @@ class AndroidSignerPool(
         }
     }
 
-    override suspend fun acceptCookies(account: Account, url: String, headers: List<String>) = onMain {
-        if (!canAcceptCookies(account)) return@onMain
+    override suspend fun acceptCookies(account: Account, url: String, headers: List<String>) =
+        acceptCookies(account, url, headers, allowOffline = false)
+
+    override suspend fun acceptCookies(account: Account, url: String, headers: List<String>, allowOffline: Boolean) = onMain {
+        val requireOnline = !allowOffline
+        if (!canAcceptCookies(account, requireOnline)) return@onMain
         when (account.cookieSource) {
             AccountCookieSource.JAR -> state.updateAccount(account.id, account.revision) { current ->
-                if (canAcceptCookies(current)) current.copy(
+                if (canAcceptCookies(current, requireOnline)) current.copy(
                     storedCookies = AccountCookieJar.accept(current.storedCookies, url, headers)
                 ) else current
             }
-            AccountCookieSource.DEFAULT_WEBVIEW -> defaultBrowser.withLock { writeBrowserCookies(account, url, headers) }
-            AccountCookieSource.PROFILE -> writeBrowserCookies(account, url, headers)
+            AccountCookieSource.DEFAULT_WEBVIEW -> defaultBrowser.withLock { writeBrowserCookies(account, url, headers, requireOnline) }
+            AccountCookieSource.PROFILE -> writeBrowserCookies(account, url, headers, requireOnline)
         }
     }
 
-    private fun canAcceptCookies(account: Account): Boolean =
-        online && state.matches(account) && !isEditing(account.id) && supportsAccount(account)
+    private fun canAcceptCookies(account: Account, requireOnline: Boolean = true): Boolean =
+        (!requireOnline || online) && state.matches(account) && !isEditing(account.id) && supportsAccount(account)
 
-    private suspend fun writeBrowserCookies(account: Account, url: String, headers: List<String>) {
-        if (!canAcceptCookies(account)) return
+    private suspend fun writeBrowserCookies(account: Account, url: String, headers: List<String>, requireOnline: Boolean = true) {
+        if (!canAcceptCookies(account, requireOnline)) return
         val manager = requireNotNull(browserCookies(account))
         for (header in headers) {
-            if (!canAcceptCookies(account)) return
+            if (!canAcceptCookies(account, requireOnline)) return
             withTimeoutOrNull(3000) { setCookie(manager, url, header) }
         }
         scheduleCookieFlush(manager)
@@ -800,8 +816,8 @@ class AndroidSignerPool(
         if (!state.matches(account) || isEditing(account.id)) throw GatewayFailure(401, "账号登录状态已变更。")
     }
 
-    private fun checkUsable(account: Account) {
-        if (!online) throw GatewayFailure(503, "本地服务已停止。")
+    private fun checkUsable(account: Account, requireOnline: Boolean = true) {
+        if (requireOnline && !online) throw GatewayFailure(503, "本地服务已停止。")
         state.snapshot.regionPause?.let { throw RegionPaused(it) }
         if (!supportsAccount(account)) throw GatewayFailure(503, UNREADABLE_ACCOUNT_LOGIN)
         if (!state.matches(account) || isEditing(account.id)) throw GatewayFailure(401, "账号登录状态已变更。")
@@ -1293,7 +1309,12 @@ class AndroidSignerPool(
                 if (proof.isEmpty()) throw GatewayFailure(502, "WAA 快照为空。")
                 return proof
             }
-            if (!proof.startsWith('!')) throw GatewayFailure(502, "WAA 签名结果无效。")
+            if (!proof.startsWith('!')) {
+                val preview = proof.take(24).replace("\r", "\\r").replace("\n", "\\n")
+                val detail = if (proof.isEmpty()) "empty" else "len=${proof.length}, prefix=$preview"
+                logs.log("Session", "[${account.label}] WAA snapshot 返回无效值（$detail）", LogLevel.WARN)
+                throw GatewayFailure(502, "WAA 签名结果无效。")
+            }
             return proof
         }
 

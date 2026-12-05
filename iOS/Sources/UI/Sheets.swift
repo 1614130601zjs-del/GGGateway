@@ -286,9 +286,7 @@ struct LoginWebViewSheet: View {
                 showLoginError = true
                 return
             }
-            if container.server.isRunning {
-                Task { await container.refreshAccount(id: id, reloadPage: false) }
-            }
+            container.refreshAfterCredentialUpdate(id: id)
         case .new(let label):
             let session = await draftSession()
             hasSAPISID = session.hasSAPISID
@@ -299,9 +297,7 @@ struct LoginWebViewSheet: View {
             }
             do {
                 let account = try await container.pool.addAccount(label: label, session: session)
-                if container.server.isRunning {
-                    Task { await container.refreshAccount(id: account.id, reloadPage: false) }
-                }
+                container.refreshAfterCredentialUpdate(id: account.id)
                 onAccountAdded?()
             } catch {
                 loginErrorMessage = error.localizedDescription
@@ -531,9 +527,7 @@ struct CookieImportSheet: View {
                 onAccountAdded?()
             }
 
-            if container.server.isRunning {
-                Task { await container.refreshAccount(id: accountID, reloadPage: false) }
-            }
+            container.refreshAfterCredentialUpdate(id: accountID)
             dismiss()
         } catch {
             errorMessage = error.localizedDescription

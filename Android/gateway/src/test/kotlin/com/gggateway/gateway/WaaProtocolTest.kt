@@ -261,6 +261,8 @@ class WaaProtocolTest {
             flags = WaaBootstrapFlags(emptyList(), emptyList(), null),
         )
         assertFalse("sampleText" in initExpr)
+        assertTrue("""if (typeof Object.hasOwn !== "function")""" in initExpr)
+        assertTrue("""Object.prototype.hasOwnProperty.call(Object(target), property)""" in initExpr)
 
         val snapEmptySample = WaaShellBridge.snapshotExpression(digest = "digest-image-only", promptSample = "")
         assertTrue("if (field && (digestText.length > 0 || nextSample.length > 0))" in snapEmptySample)

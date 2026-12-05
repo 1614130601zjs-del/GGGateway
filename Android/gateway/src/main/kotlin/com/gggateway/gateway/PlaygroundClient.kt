@@ -117,8 +117,44 @@ class PlaygroundClient(
         }
     }
 
-    private suspend fun fetchAccountTier(account: Account, session: SessionMaterial, allowDisabled: Boolean = false): AccountTier = try {
-        val result = control(account, session, "GetAiStudioBenefitTier", allowDisabled = allowDisabled)
+    suspend fun probeTier(id: String): AccountTier {
+        if (state.snapshot.regionPause != null) return AccountTier.UNKNOWN
+        val account = state.account(id)?.takeIf {
+            it.signedIn && signer.supportsAccount(it) && !signer.isEditing(id)
+        } ?: return AccountTier.UNKNOWN
+        return try {
+            val session = signer.material(account, allowOffline = true)
+            val tier = fetchAccountTier(account, session, allowDisabled = true, requireEnabled = false)
+            if (tier != AccountTier.UNKNOWN) {
+                state.updateAccount(id, account.revision) {
+                    if (!signer.isEditing(id)) it.copy(tier = tier, loginRequired = false) else it
+                }
+                logs.log("Upstream", "[${account.label}] 检测到等级：${tier.label}")
+            }
+            tier
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            if (error is AccountUnavailable || error is RegionPaused || currentAccount(account, allowDisabled = true) == null) {
+                return AccountTier.UNKNOWN
+            }
+            if (error is UpstreamFailure && error.kind == UpstreamFailureKind.VERIFICATION) {
+                state.updateAccount(id, account.revision) {
+                    if (!signer.isEditing(id)) it.copy(verification = error.message) else it
+                }
+            }
+            logs.log("Upstream", "[${account.label}] 账号等级检测失败：${error.message}", LogLevel.WARN)
+            AccountTier.UNKNOWN
+        }
+    }
+
+    private suspend fun fetchAccountTier(
+        account: Account,
+        session: SessionMaterial,
+        allowDisabled: Boolean = false,
+        requireEnabled: Boolean = true,
+    ): AccountTier = try {
+        val result = control(account, session, "GetAiStudioBenefitTier", allowDisabled = allowDisabled, requireEnabled = requireEnabled)
         AccountTier.parseBenefitTier(result)
     } catch (error: UpstreamFailure) {
         if (error.kind == UpstreamFailureKind.VERIFICATION) throw error
@@ -139,9 +175,23 @@ class PlaygroundClient(
         }
     }
 
-    private suspend fun control(account: Account, session: SessionMaterial, method: String, allowDisabled: Boolean = false): String {
+    private suspend fun control(
+        account: Account,
+        session: SessionMaterial,
+        method: String,
+        allowDisabled: Boolean = false,
+        requireEnabled: Boolean = true,
+    ): String {
         val started = System.nanoTime()
-        return exchange(account, session, method, "[]", metadataClient, allowDisabled = allowDisabled) { call, response ->
+        return exchange(
+            account,
+            session,
+            method,
+            "[]",
+            metadataClient,
+            allowDisabled = allowDisabled,
+            requireEnabled = requireEnabled,
+        ) { call, response ->
             val raw = response.body?.byteStream()?.use { readBounded(it, 8 * 1024 * 1024) }.orEmpty()
             val durationMs = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(0L)
             if (state.snapshot.config.saveCaptures) captures.save(CapturedTraffic(CaptureSummary(
@@ -150,7 +200,7 @@ class PlaygroundClient(
                 model = method, accountLabel = account.label, httpStatus = response.code, durationMs = durationMs),
                 clientRequestBody = "[]", upstreamRawResponse = raw, clientRawResponse = raw))
             requireSuccess(call, response, raw)
-            acceptCookies(account, method, response, allowDisabled = allowDisabled)
+            acceptCookies(account, method, response, allowDisabled = allowDisabled, allowOffline = !requireEnabled)
             raw
         }
     }
@@ -376,9 +426,17 @@ class PlaygroundClient(
         return GatewayFailure(401, "请先添加并登录 Google 账号。")
     }
 
-    private suspend fun acceptCookies(account: Account, endpoint: String, response: Response, allowDisabled: Boolean = false) {
+    private suspend fun acceptCookies(
+        account: Account,
+        endpoint: String,
+        response: Response,
+        allowDisabled: Boolean = false,
+        allowOffline: Boolean = false,
+    ) {
         val headers = response.headers.values("Set-Cookie")
-        if (headers.isNotEmpty() && currentAccount(account, allowDisabled) != null) signer.acceptCookies(account, "$rpcBase/$endpoint", headers)
+        if (headers.isNotEmpty() && currentAccount(account, allowDisabled) != null) {
+            signer.acceptCookies(account, "$rpcBase/$endpoint", headers, allowOffline = allowOffline)
+        }
     }
 
     private suspend fun requireSuccess(call: Call, response: Response, body: String) {
@@ -395,8 +453,8 @@ class PlaygroundClient(
         throw failure
     }
 
-    private fun ensureEnabled() {
-        if (!enabled) throw GatewayFailure(503, "本地服务已停止。")
+    private fun ensureEnabled(requireEnabled: Boolean = true) {
+        if (requireEnabled && !enabled) throw GatewayFailure(503, "本地服务已停止。")
         state.snapshot.regionPause?.let { throw RegionPaused(it) }
     }
 
@@ -404,16 +462,17 @@ class PlaygroundClient(
         it.revision == account.revision && (allowDisabled || it.enabled) && it.signedIn && signer.supportsAccount(it) && !signer.isEditing(account.id)
     }
 
-    private fun ensureCallActive(call: Call, account: Account, allowDisabled: Boolean = false) {
-        ensureEnabled()
+    private fun ensureCallActive(call: Call, account: Account, allowDisabled: Boolean = false, requireEnabled: Boolean = true) {
+        ensureEnabled(requireEnabled)
         if (active[call]?.accountCancelled == true || currentAccount(account, allowDisabled) == null) throw AccountUnavailable()
     }
 
     private fun saturatingIncrement(value: Int): Int = if (value < Int.MAX_VALUE) value + 1 else Int.MAX_VALUE
 
     private suspend fun <T> exchange(account: Account, session: SessionMaterial, endpoint: String, wire: String,
-        client: OkHttpClient, canUse: () -> Boolean = { true }, allowDisabled: Boolean = false, process: suspend (Call, Response) -> T): T = coroutineScope {
-        ensureEnabled()
+        client: OkHttpClient, canUse: () -> Boolean = { true }, allowDisabled: Boolean = false,
+        requireEnabled: Boolean = true, process: suspend (Call, Response) -> T): T = coroutineScope {
+        ensureEnabled(requireEnabled)
         val latestAccount = currentAccount(account, allowDisabled) ?: throw AccountUnavailable()
         if (!canUse()) throw AccountUnavailable()
         val isGeneration = endpoint == "GenerateContent"
@@ -427,13 +486,13 @@ class PlaygroundClient(
         active[call] = activeCall
         val watcher = launch(start = CoroutineStart.UNDISPATCHED) { try { awaitCancellation() } finally { call.cancel() } }
         try {
-            ensureCallActive(call, account, allowDisabled)
+            ensureCallActive(call, account, allowDisabled, requireEnabled)
             if (!canUse()) throw AccountUnavailable()
             val response = await(call)
             withContext(Dispatchers.IO) {
                 response.use {
-                    ensureCallActive(call, account, allowDisabled)
-                    process(call, it).also { ensureCallActive(call, account, allowDisabled) }
+                    ensureCallActive(call, account, allowDisabled, requireEnabled)
+                    process(call, it).also { ensureCallActive(call, account, allowDisabled, requireEnabled) }
                 }
             }
         } catch (error: Exception) {

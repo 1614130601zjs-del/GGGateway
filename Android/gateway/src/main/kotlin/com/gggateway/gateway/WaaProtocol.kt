@@ -352,6 +352,18 @@ object WaaShellBridge {
         val tokenJson = jsString(flags.persistedToken.orEmpty())
         return """
             (async () => {
+              if (typeof Object.hasOwn !== "function") {
+                Object.defineProperty(Object, "hasOwn", {
+                  value: function (target, property) {
+                    if (target === null || target === undefined) {
+                      throw new TypeError("Cannot convert undefined or null to object");
+                    }
+                    return Object.prototype.hasOwnProperty.call(Object(target), property);
+                  },
+                  configurable: true,
+                  writable: true
+                });
+              }
               if (window.__waaVM && typeof window.__waaVM.shutdown === "function") {
                 try { window.__waaVM.shutdown(); } catch (_) {}
               }

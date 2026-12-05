@@ -324,9 +324,17 @@ class LocalGateway(
                 val conversion = ResponseConversion(protocol, spec, delivery != Delivery.ONE, request["stream_options"]["include_usage"].boolean ?: true,
                     search, capturesOn, signatures)
                 response = conversion
-                disconnect = call.attributes[ClientSocketReadJob].invokeOnCompletion {
-                    requestJob.cancel(CancellationException("Client disconnected"))
+                fun armDisconnect() {
+                    disconnect?.dispose()
+                    disconnect = call.attributes[ClientSocketReadJob].invokeOnCompletion {
+                        requestJob.cancel(CancellationException("Client disconnected"))
+                    }
                 }
+                fun disarmDisconnect() {
+                    disconnect?.dispose()
+                    disconnect = null
+                }
+                armDisconnect()
                 currentCoroutineContext().ensureActive()
                 streamPower.acquire().use {
                     if (delivery == Delivery.ONE) {
@@ -335,14 +343,14 @@ class LocalGateway(
                         val payload = conversion.clientResponse() ?: throw GatewayFailure(502, "上游响应为空。")
                         if (capturesOn) clientResponse = capturedJson(payload)
                         trace.returningBufferedResponse()
-                        disconnect?.dispose()
+                        disarmDisconnect()
                         call.json(payload)
                         trace.observeClientResponse(payload)
                         ensureLive(id)
                         conversion.commitSignatures()
                     } else {
                         val streaming = streamGeneration(call, id, protocol, delivery, spec, wire, catalog, trace, capture, conversion,
-                            upstreamFinished = { disconnect?.dispose() })
+                            armDisconnect = ::armDisconnect, disarmDisconnect = ::disarmDisconnect)
                         code = streaming.first
                         errorMessage = streaming.second
                         end = if (code == 200) InvocationStatus.SUCCESS else InvocationStatus.ERROR
@@ -395,71 +403,123 @@ class LocalGateway(
 
     private suspend fun streamGeneration(
         call: ApplicationCall, id: Long, protocol: ApiProtocol, delivery: Delivery, spec: ModelSpec, wire: JsonArray, catalog: Catalog,
-        trace: InvocationTrace, capture: RequestCapture?, conversion: ResponseConversion, upstreamFinished: () -> Unit,
-    ): Pair<Int, String?> = coroutineScope {
-        data class Message(val event: OutputEvent? = null, val failure: GatewayFailure? = null)
-        val messages = Channel<Message>(1)
-        val producer = launch {
-            suspend fun emit(event: OutputEvent) { messages.send(Message(event = event)) }
-            try {
-                upstream.generate(spec, wire, catalog, trace, capture) { conversion.accept(it, ::emit) }
-                conversion.finish(::emit)
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                messages.send(Message(failure = error as? GatewayFailure ?: GatewayFailure(502, error.message ?: "Generation failed")))
-            } finally {
-                messages.close()
-            }
-        }
+        trace: InvocationTrace, capture: RequestCapture?, conversion: ResponseConversion,
+        armDisconnect: () -> Unit, disarmDisconnect: () -> Unit,
+    ): Pair<Int, String?> {
+        var failure: GatewayFailure? = null
+        var terminalDelivered = false
         try {
-            // Only a frame the client can use should commit the successful response.
-            val first = messages.receiveCatching().getOrNull()
-            first?.failure?.let { throw it }
-            if (first == null) throw GatewayFailure(502, "上游响应为空。")
-            ensureLive(id)
-            var failure: GatewayFailure? = null
-            val contentType = if (delivery == Delivery.SSE) ContentType.Text.EventStream else ContentType.Application.Json
-            call.response.header("X-Accel-Buffering", "no")
-            writingResponse {
-                call.respondBytesWriter(contentType, HttpStatusCode.OK) {
-                    var any = false
-                    suspend fun framing(frame: String) {
-                        writeFrame(frame)
-                        capture?.clientRaw?.append(frame)
+            coroutineScope {
+                data class Message(val event: OutputEvent? = null, val failure: GatewayFailure? = null)
+                val messages = Channel<Message>(1)
+                val producer = launch {
+                    suspend fun emit(event: OutputEvent) { messages.send(Message(event = event)) }
+                    try {
+                        upstream.generate(spec, wire, catalog, trace, capture) { conversion.accept(it, ::emit) }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        messages.send(Message(failure = error as? GatewayFailure ?: GatewayFailure(502, error.message ?: "Generation failed")))
+                    } finally {
+                        messages.close()
                     }
-                    if (delivery == Delivery.JSON_ARRAY) framing("[")
-                    suspend fun write(event: OutputEvent) {
+                }
+                try {
+                    // Only a frame the client can use should commit the successful response.
+                    val first = messages.receiveCatching().getOrNull()
+                    first?.failure?.let { throw it }
+                    val immediateFinish = if (first == null) {
+                        disarmDisconnect()
                         ensureLive(id)
-                        val json = event.body.toString()
-                        val payload = if (delivery == Delivery.SSE) "data: $json\n\n"
-                        else (if (any) "," else "") + json
-                        writeFrame(payload)
-                        trace.observeClientResponse(event.body)
-                        any = true
-                        capture?.clientChunk(payload, json)
-                    }
-                    first.event?.let { write(it) }
-                    for (message in messages) {
-                        message.failure?.let { failure = it }
-                        message.event?.let { write(it) }
-                    }
-                    upstreamFinished()
+                        buildList { conversion.finish(::add) }.ifEmpty { throw GatewayFailure(502, "上游响应为空。") }
+                    } else emptyList()
                     ensureLive(id)
-                    val error = failure
-                    if (error != null) write(OutputEvent(clientError(protocol, error)))
-                    if (delivery == Delivery.JSON_ARRAY) framing("]")
-                    else if (protocol == ApiProtocol.OPENAI) framing("data: [DONE]\n\n")
+                    val contentType = if (delivery == Delivery.SSE) ContentType.Text.EventStream else ContentType.Application.Json
+                    call.response.header("X-Accel-Buffering", "no")
+                    writingResponse {
+                        call.respondBytesWriter(contentType, HttpStatusCode.OK) {
+                            var any = false
+                            suspend fun framing(frame: String) {
+                                writeFrame(frame)
+                                capture?.clientRaw?.append(frame)
+                            }
+                            if (delivery == Delivery.JSON_ARRAY) framing("[")
+                            suspend fun write(event: OutputEvent) {
+                                ensureLive(id)
+                                val json = event.body.toString()
+                                val payload = if (delivery == Delivery.SSE) "data: $json\n\n"
+                                else (if (any) "," else "") + json
+                                writeFrame(payload)
+                                trace.observeClientResponse(event.body)
+                                any = true
+                                capture?.clientChunk(payload, json)
+                            }
+                            suspend fun writeStreamEvent(event: OutputEvent) {
+                                val terminal = delivery == Delivery.SSE && event.isTerminal(protocol)
+                                val watchRemainingUpstream = terminal && protocol == ApiProtocol.GEMINI
+                                if (terminal) {
+                                    // Pause callback strictly across the terminal flush so a loopback close cannot race before terminalDelivered is set.
+                                    ensureLive(id)
+                                    disarmDisconnect()
+                                }
+                                write(event)
+                                if (terminal) {
+                                    terminalDelivered = true
+                                    if (watchRemainingUpstream) {
+                                        // Re-arm immediately so a hanging upstream still cancels on peer close while preserving 200.
+                                        armDisconnect()
+                                        ensureLive(id)
+                                    }
+                                }
+                            }
+                            if (first != null) {
+                                first.event?.let { writeStreamEvent(it) }
+                                for (message in messages) {
+                                    message.failure?.let { failure = it }
+                                    message.event?.let { writeStreamEvent(it) }
+                                }
+                            }
+                            disarmDisconnect()
+                            ensureLive(id)
+                            val error = failure
+                            if (error != null) {
+                                write(OutputEvent(clientError(protocol, error)))
+                            } else if (first != null) {
+                                conversion.finish { writeStreamEvent(it) }
+                            } else {
+                                for (event in immediateFinish) writeStreamEvent(event)
+                            }
+                            if (delivery == Delivery.JSON_ARRAY) {
+                                framing("]")
+                                if (error == null) terminalDelivered = true
+                            } else if (protocol == ApiProtocol.OPENAI) {
+                                framing("data: [DONE]\n\n")
+                            }
+                        }
+                    }
+                } finally {
+                    producer.cancel()
+                    messages.cancel()
+                    withContext(NonCancellable) { producer.cancelAndJoin() }
                 }
             }
-            ensureLive(id)
-            if (failure == null) conversion.commitSignatures()
-            (failure?.status ?: 200) to failure?.message
-        } finally {
-            producer.cancel()
-            messages.cancel()
-            withContext(NonCancellable) { producer.cancelAndJoin() }
+        } catch (error: ClientDisconnected) {
+            if (!terminalDelivered || failure != null || !isLive(id)) throw error
+        } catch (cancelled: CancellationException) {
+            if (!terminalDelivered || failure != null || !isLive(id)) throw cancelled
         }
+        if (!isLive(id)) throw CancellationException("本地服务已停止。")
+        if (!terminalDelivered) currentCoroutineContext().ensureActive()
+        if (failure == null) conversion.commitSignatures()
+        return (failure?.status ?: 200) to failure?.message
+    }
+
+    private fun isLive(id: Long): Boolean = id == generation && status.value != GatewayPhase.STOPPED
+
+    private fun OutputEvent.isTerminal(protocol: ApiProtocol): Boolean = when (protocol) {
+        ApiProtocol.GEMINI -> !body["candidates"][0]["finishReason"].text.isNullOrBlank() ||
+            !body["promptFeedback"]["blockReason"].text.isNullOrBlank()
+        else -> !body["choices"][0]["finish_reason"].text.isNullOrBlank()
     }
 
     private suspend fun ensureLive(id: Long) {

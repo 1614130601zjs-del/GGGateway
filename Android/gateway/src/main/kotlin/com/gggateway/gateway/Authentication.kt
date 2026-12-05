@@ -262,6 +262,9 @@ interface AccountSigner {
     fun isEditing(accountId: String): Boolean = false
     fun supportsAccount(account: Account): Boolean = true
     suspend fun material(account: Account): SessionMaterial
+    suspend fun material(account: Account, allowOffline: Boolean): SessionMaterial = material(account)
     suspend fun sign(account: Account, digest: String, reload: Boolean, promptSample: String = ""): SignedRequest
     suspend fun acceptCookies(account: Account, url: String, headers: List<String>)
+    suspend fun acceptCookies(account: Account, url: String, headers: List<String>, allowOffline: Boolean) =
+        acceptCookies(account, url, headers)
 }

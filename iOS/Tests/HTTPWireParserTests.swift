@@ -52,6 +52,23 @@ final class HTTPWireParserTests: XCTestCase {
         let same = try await head(path: "/v1/models", headers: "Origin: http://localhost:18080\r\n")
         XCTAssertNil(try LocalBrowserAccess.origin(for: same, port: 18080, hasAPIKey: false))
 
+        let nullOrigin = try await head(path: "/v1/chat/completions", headers: "Origin: null\r\nSec-Fetch-Site: cross-site\r\n")
+        XCTAssertThrowsError(try LocalBrowserAccess.origin(for: nullOrigin, port: 18080, hasAPIKey: false))
+        XCTAssertEqual(try LocalBrowserAccess.origin(for: nullOrigin, port: 18080, hasAPIKey: true), "null")
+
+        let fileOrigin = try await head(path: "/v1/chat/completions", headers: "Origin: file:///tmp/index.html\r\n")
+        XCTAssertThrowsError(try LocalBrowserAccess.origin(for: fileOrigin, port: 18080, hasAPIKey: true))
+
+        let pnaHead = try await head(
+            path: "/v1/models",
+            headers: "Origin: https://example.github.io\r\nAccess-Control-Request-Private-Network: true\r\n"
+        )
+        let pnaOrigin = try LocalBrowserAccess.origin(for: pnaHead, port: 18080, hasAPIKey: true)
+        XCTAssertEqual(pnaOrigin, "https://example.github.io")
+        XCTAssertTrue(LocalBrowserAccess.allowsPrivateNetwork(for: pnaHead.headers, origin: pnaOrigin))
+        XCTAssertFalse(LocalBrowserAccess.allowsPrivateNetwork(for: pnaHead.headers, origin: nil))
+        XCTAssertFalse(LocalBrowserAccess.allowsPrivateNetwork(for: api.headers, origin: foreign))
+
         let noOrigin = try await head(path: "/v1/models", headers: "Sec-Fetch-Site: cross-site\r\n")
         XCTAssertThrowsError(try LocalBrowserAccess.origin(for: noOrigin, port: 18080, hasAPIKey: false))
         let nonLocalHost = try await head(path: "/", host: "elsewhere.test:18080")

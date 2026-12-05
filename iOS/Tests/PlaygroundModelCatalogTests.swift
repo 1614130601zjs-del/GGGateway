@@ -334,12 +334,73 @@ final class PlaygroundModelCatalogTests: XCTestCase {
         )
         XCTAssertEqual(nativeMax["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("XHIGH"))
 
-        let disabled = try APIConverters.openAIToGeminiRequest(
+        let disabledArgon = try APIConverters.openAIToGeminiRequest(
             .object(["messages": messages, "reasoning_effort": .string("none")]), spec: argon
         )
-        XCTAssertEqual(disabled["generationConfig"]?["thinkingConfig"]?["includeThoughts"], .bool(false))
-        XCTAssertEqual(disabled["generationConfig"]?["thinkingConfig"]?["thinkingBudget"], .int(0))
-        XCTAssertNil(disabled["generationConfig"]?["thinkingConfig"]?["thinkingLevel"])
+        XCTAssertEqual(disabledArgon["generationConfig"]?["thinkingConfig"]?["includeThoughts"], .bool(true))
+        XCTAssertEqual(disabledArgon["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("LOW"))
+        XCTAssertNil(disabledArgon["generationConfig"]?["thinkingConfig"]?["thinkingBudget"])
+        let disabledArgonWire = try MakerSuiteWireEncoder.encodeRequest(disabledArgon, upstreamModel: argon.upstreamModel)
+        let disabledArgonWireThinking = disabledArgonWire[MakerSuiteWireEncoder.RequestSlot.config][MakerSuiteWireEncoder.ConfigSlot.thinking]
+        XCTAssertEqual(disabledArgonWireThinking?[0], .int(1))
+        XCTAssertEqual(disabledArgonWireThinking?[1], .null)
+        XCTAssertEqual(disabledArgonWireThinking?[3], .int(1))
+
+        let disabledArgonExplicitHide = try APIConverters.openAIToGeminiRequest(
+            .object(["messages": messages, "reasoning_effort": .string("none"), "include_thoughts": .bool(false)]), spec: argon
+        )
+        XCTAssertEqual(disabledArgonExplicitHide["generationConfig"]?["thinkingConfig"]?["includeThoughts"], .bool(false))
+        XCTAssertEqual(disabledArgonExplicitHide["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("LOW"))
+        XCTAssertNil(disabledArgonExplicitHide["generationConfig"]?["thinkingConfig"]?["thinkingBudget"])
+
+        let disabledFlash = try APIConverters.openAIToGeminiRequest(
+            .object(["messages": messages, "thinking": .object(["type": .string("disabled")])]), spec: flash3
+        )
+        XCTAssertEqual(disabledFlash["generationConfig"]?["thinkingConfig"]?["includeThoughts"], .bool(true))
+        XCTAssertEqual(disabledFlash["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("MINIMAL"))
+        XCTAssertNil(disabledFlash["generationConfig"]?["thinkingConfig"]?["thinkingBudget"])
+        let disabledFlashWire = try MakerSuiteWireEncoder.encodeRequest(disabledFlash, upstreamModel: flash3.upstreamModel)
+        let disabledFlashWireThinking = disabledFlashWire[MakerSuiteWireEncoder.RequestSlot.config][MakerSuiteWireEncoder.ConfigSlot.thinking]
+        XCTAssertEqual(disabledFlashWireThinking?[0], .int(1))
+        XCTAssertEqual(disabledFlashWireThinking?[1], .null)
+        XCTAssertEqual(disabledFlashWireThinking?[3], .int(4))
+
+        for zeroBudget in [JSONValue.double(0.0), JSONValue.string("0"), JSONValue.string("0.0")] {
+            let nativeDisabledArgon = try APIConverters.prepareNativeGeminiRequest(
+                .object([
+                    "contents": .array([.object(["parts": .array([.object(["text": .string("hi")])])])]),
+                    "generationConfig": .object(["thinkingConfig": .object(["thinkingBudget": zeroBudget])])
+                ]),
+                spec: argon
+            )
+            XCTAssertEqual(nativeDisabledArgon["generationConfig"]?["thinkingConfig"]?["includeThoughts"], .bool(true))
+            XCTAssertEqual(nativeDisabledArgon["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("LOW"))
+            XCTAssertNil(nativeDisabledArgon["generationConfig"]?["thinkingConfig"]?["thinkingBudget"])
+        }
+        XCTAssertEqual(JSONValue.string("1024").protoIntValue, 1024)
+        XCTAssertNil(JSONValue.string("0.5").protoIntValue)
+
+        let legacySpec = PlaygroundModelSpec(
+            displayModel: "pg-gemini-2.5-flash",
+            upstreamModel: "gemini-2.5-flash",
+            thinkingLevel: nil,
+            supportedThinkingLevels: []
+        )
+        let disabledLegacy = try APIConverters.openAIToGeminiRequest(
+            .object(["messages": messages, "reasoning_effort": .string("none")]), spec: legacySpec
+        )
+        XCTAssertEqual(disabledLegacy["generationConfig"]?["thinkingConfig"]?["includeThoughts"], .bool(false))
+        XCTAssertEqual(disabledLegacy["generationConfig"]?["thinkingConfig"]?["thinkingBudget"], .int(0))
+        XCTAssertNil(disabledLegacy["generationConfig"]?["thinkingConfig"]?["thinkingLevel"])
+        let disabledLegacyString = try APIConverters.prepareNativeGeminiRequest(
+            .object([
+                "contents": .array([.object(["parts": .array([.object(["text": .string("hi")])])])]),
+                "generationConfig": .object(["thinkingConfig": .object(["thinkingBudget": .string("0")])])
+            ]),
+            spec: legacySpec
+        )
+        XCTAssertEqual(disabledLegacyString["generationConfig"]?["thinkingConfig"]?["includeThoughts"], .bool(false))
+        XCTAssertEqual(disabledLegacyString["generationConfig"]?["thinkingConfig"]?["thinkingBudget"], .int(0))
 
         let argonHigh = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-4-argon-high"))
         let nativeDisabledWithSuffix = try APIConverters.prepareNativeGeminiRequest(

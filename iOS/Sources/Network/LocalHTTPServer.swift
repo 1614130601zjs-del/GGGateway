@@ -563,7 +563,13 @@ final class LocalHTTPServer: ObservableObject {
 
     private func route(_ req: ParsedHTTPRequest, effectivePath: String, connection: NWConnection, listenerID: UUID) async {
         if req.method == "OPTIONS" {
-            await sendRaw(connection, status: 204, statusText: "No Content", contentType: "text/plain", body: Data())
+            let allowPrivateNetwork = LocalBrowserAccess.allowsPrivateNetwork(
+                for: req.headers, origin: LocalBrowserAccess.allowedOrigin
+            )
+            let extra = allowPrivateNetwork ? ["Access-Control-Allow-Private-Network: true"] : []
+            await sendRaw(
+                connection, status: 204, statusText: "No Content", contentType: "text/plain", body: Data(), extraHeaders: extra
+            )
             return
         }
 
@@ -1195,12 +1201,12 @@ final class LocalHTTPServer: ObservableObject {
 
     private nonisolated func sendRaw(
         _ connection: NWConnection, status: Int, statusText: String, contentType: String,
-        body: Data, retryAfterSeconds: Int? = nil
+        body: Data, retryAfterSeconds: Int? = nil, extraHeaders: [String] = []
     ) async {
         do {
             try await writeResponse(
                 connection, status: status, statusText: statusText, contentType: contentType,
-                body: body, retryAfterSeconds: retryAfterSeconds
+                body: body, retryAfterSeconds: retryAfterSeconds, extraHeaders: extraHeaders
             )
         } catch {
             connection.cancel()
@@ -1209,14 +1215,15 @@ final class LocalHTTPServer: ObservableObject {
 
     private nonisolated func writeResponse(
         _ connection: NWConnection, status: Int, statusText: String, contentType: String,
-        body: Data, retryAfterSeconds: Int?, listenerID: UUID? = nil
+        body: Data, retryAfterSeconds: Int?, listenerID: UUID? = nil, extraHeaders: [String] = []
     ) async throws {
         let retryHeaders = retryAfterSeconds.map { "Retry-After: \($0)\r\n" } ?? ""
+        let additionalHeaders = extraHeaders.map { "\($0)\r\n" }.joined()
         let length = status == 204 ? "" : "Content-Length: \(body.count)\r\n"
         let header =
             "HTTP/1.1 \(status) \(statusText)\r\n" +
             "Content-Type: \(contentType)\r\n" +
-            length + corsHeaders + retryHeaders +
+            length + corsHeaders + additionalHeaders + retryHeaders +
             "Connection: close\r\n\r\n"
         try await sendBytes(connection, data: Data(header.utf8))
         if !body.isEmpty { try await sendBytes(connection, data: body) }

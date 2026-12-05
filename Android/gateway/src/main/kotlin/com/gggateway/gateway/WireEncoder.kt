@@ -202,8 +202,9 @@ internal object WireEncoder {
             is JsonArray -> wire(5 to wireList(JsonArray(node.map { scalar(it, depth + 1) })))
             is JsonPrimitive -> when {
                 node.isString -> wire(2 to node)
-                node.boolean != null -> wire(3 to node)
-                else -> wire(1 to node)
+                node.content == "true" || node.content == "false" -> wire(3 to node)
+                isValidStrictJsonNumber(node) -> wire(1 to node)
+                else -> wire(2 to JsonPrimitive(node.content))
             }
         }
     }
@@ -249,7 +250,7 @@ internal object WireEncoder {
     private val thinkingLevels = mapOf("LOW" to 1, "MEDIUM" to 2, "HIGH" to 3, "MINIMAL" to 4, "XHIGH" to 6)
     private fun thinking(node: JsonElement?): JsonArray? {
         val level = thinkingLevels[node["thinkingLevel"].text?.trim()?.uppercase() ?: node["thinking_level"].text?.trim()?.uppercase()]
-        val budget = node["thinkingBudget"].integer ?: node["thinking_budget"].integer
+        val budget = node["thinkingBudget"].wholeInt ?: node["thinking_budget"].wholeInt
         val include = node["includeThoughts"].boolean ?: node["include_thoughts"].boolean
         val mode = include?.let { if (it && (level != null || budget != 0)) 1 else 0 }
         return wire(0 to value(mode), 1 to value(budget?.takeIf { level == null && it >= -1 }), 3 to value(level)).takeIf { it.isNotEmpty() }
@@ -275,7 +276,7 @@ internal object WireEncoder {
         }
         val callConfig = configuration["functionCallingConfig"].present ?: configuration["function_calling_config"]
         val allowed = ((callConfig["allowedFunctionNames"] as? JsonArray) ?: callConfig["allowed_function_names"]).items.mapNotNull { it.text?.trim() }.toSet()
-        val filtered = if (allowed.isEmpty()) functions else functions.filter { it[0].text in allowed }
+        val filtered = if (allowed.isEmpty()) functions else functions.filter { it.at(0).text in allowed }
         if (!callConfig["mode"].text.equals("NONE", true) && filtered.isNotEmpty()) add(wire(1 to JsonArray(filtered)))
     }
 
@@ -321,5 +322,5 @@ internal object WireEncoder {
         )
     }
 
-    private fun number(node: JsonElement?): JsonElement? = node?.takeIf { it.text == null && it.number != null }
+    private fun number(node: JsonElement?): JsonElement? = (node as? JsonPrimitive)?.takeIf(::isValidStrictJsonNumber)
 }

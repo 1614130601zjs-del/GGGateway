@@ -33,6 +33,16 @@ internal open class StoredEnumSerializer<E : Enum<E>>(
 
 internal val JsonElement?.text: String? get() = (this as? JsonPrimitive)?.takeIf { it.isString }?.content
 internal val JsonElement?.integer: Int? get() = (this as? JsonPrimitive)?.intOrNull
+internal val JsonElement?.wholeInt: Int?
+    get() {
+        val primitive = this as? JsonPrimitive ?: return null
+        val text = primitive.content.trim()
+        if (text.isEmpty() || !strictJsonNumberRegex.matches(text)) return null
+        text.toIntOrNull()?.let { return it }
+        val value = text.toDoubleOrNull()?.takeIf { it.isFinite() } ?: return null
+        if (value % 1.0 != 0.0 || value < Int.MIN_VALUE.toDouble() || value > Int.MAX_VALUE.toDouble()) return null
+        return value.toInt()
+    }
 internal val JsonElement?.long: Long? get() = (this as? JsonPrimitive)?.longOrNull
 internal val JsonElement?.number: Double? get() = (this as? JsonPrimitive)?.doubleOrNull?.takeIf { it.isFinite() }
 internal val JsonElement?.boolean: Boolean? get() = (this as? JsonPrimitive)?.booleanOrNull
@@ -57,6 +67,38 @@ internal fun wire(vararg fields: Pair<Int, JsonElement?>): JsonArray {
 }
 internal fun wireList(vararg values: JsonElement?) = JsonArray(values.map { it ?: JsonNull })
 internal fun parseJson(body: String) = gatewayJson.parseToJsonElement(body.trim().removePrefix(")]}'").trimStart())
+
+private val strictJsonNumberRegex = Regex("""^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$""")
+
+internal fun isValidStrictJsonNumber(primitive: JsonPrimitive): Boolean =
+    !primitive.isString && strictJsonNumberRegex.matches(primitive.content) && primitive.doubleOrNull?.isFinite() == true
+
+private fun isValidStrictJson(root: JsonElement): Boolean {
+    val stack = ArrayDeque<JsonElement>()
+    stack.addLast(root)
+    while (stack.isNotEmpty()) {
+        when (val element = stack.removeLast()) {
+            JsonNull -> Unit
+            is JsonPrimitive -> {
+                val ok = element.isString ||
+                    element.content == "true" ||
+                    element.content == "false" ||
+                    isValidStrictJsonNumber(element)
+                if (!ok) return false
+            }
+            is JsonArray -> element.forEach(stack::addLast)
+            is JsonObject -> element.values.forEach(stack::addLast)
+        }
+    }
+    return true
+}
+
+internal fun parseStrictJsonOrNull(body: String): JsonElement? {
+    val trimmed = body.trim()
+    if (trimmed.isEmpty()) return null
+    val parsed = runCatching { gatewayJson.parseToJsonElement(trimmed) }.getOrNull() ?: return null
+    return parsed.takeIf(::isValidStrictJson)
+}
 internal fun String.takeUtf16Safe(limit: Int): String {
     if (length <= limit) return this
     val end = if (limit > 0 && this[limit - 1].isHighSurrogate() && this[limit].isLowSurrogate()) limit - 1 else limit

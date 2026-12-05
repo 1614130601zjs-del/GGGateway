@@ -4,6 +4,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.nio.file.Files
 import java.time.Instant
 import java.time.ZoneId
@@ -102,7 +103,7 @@ class ProtocolTest {
         }
     }
 
-    @Test fun thinkingSuffixOverridesExplicitDisabledThinkingWhileBaseModelKeepsDisabled() {
+    @Test fun thinkingSuffixOverridesExplicitDisabledThinkingAndLevelModelsClampDisabledToLowestLevel() {
         val suffixed = assertNotNull(Catalog.merge(emptyList()).resolve("pg-gemini-4-neon-high"))
         for ((protocol, raw) in mapOf(
             ApiProtocol.OPENAI to """{"messages":[{"role":"user","content":"test"}],"reasoning_effort":"none"}""",
@@ -147,15 +148,66 @@ class ProtocolTest {
         assertEquals("HIGH", explicitHideGemini["generationConfig"]["thinkingConfig"]["thinkingLevel"].text)
 
         val base = assertNotNull(Catalog.merge(emptyList()).resolve("pg-gemini-4-neon"))
-        for ((protocol, raw) in mapOf(
+        for ((protocol, raw) in listOf(
             ApiProtocol.OPENAI to """{"messages":[{"role":"user","content":"test"}],"reasoning_effort":"none"}""",
+            ApiProtocol.OPENAI to """{"messages":[{"role":"user","content":"test"}],"thinking_budget":0.0}""",
+            ApiProtocol.OPENAI to """{"messages":[{"role":"user","content":"test"}],"thinking_budget":"0"}""",
             ApiProtocol.GEMINI to """{"contents":[{"parts":[{"text":"test"}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":0}}}""",
+            ApiProtocol.GEMINI to """{"contents":[{"parts":[{"text":"test"}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":0.0}}}""",
+            ApiProtocol.GEMINI to """{"contents":[{"parts":[{"text":"test"}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":"0"}}}""",
         )) {
             val gemini = RequestConversion.gemini(protocol, parseJson(raw) as JsonObject, base, ThoughtSignatures())
+            val thinkingConfig = gemini["generationConfig"]["thinkingConfig"]
+            assertEquals(true, thinkingConfig["includeThoughts"].boolean)
+            assertEquals("LOW", thinkingConfig["thinkingLevel"].text)
+            assertNull(thinkingConfig["thinkingBudget"].present)
             val wire = WireEncoder.encode(gemini, base.model.name).at(3).at(16)
-            assertEquals(0, wire.at(0).integer)
-            assertEquals(0, wire.at(1).integer)
-            assertNull(wire.at(3).present)
+            assertEquals(1, wire.at(0).integer)
+            assertNull(wire.at(1).present)
+            assertEquals(1, wire.at(3).integer)
+        }
+        assertEquals(1024, JsonPrimitive("1024").wholeInt)
+        assertNull(JsonPrimitive("0.5").wholeInt)
+
+        val clampedExplicitHide = RequestConversion.gemini(
+            ApiProtocol.OPENAI,
+            parseJson("""{"messages":[{"role":"user","content":"test"}],"reasoning_effort":"none","include_thoughts":false}""") as JsonObject,
+            base,
+            ThoughtSignatures(),
+        )
+        assertEquals(false, clampedExplicitHide["generationConfig"]["thinkingConfig"]["includeThoughts"].boolean)
+        assertEquals("LOW", clampedExplicitHide["generationConfig"]["thinkingConfig"]["thinkingLevel"].text)
+        val clampedHideWire = WireEncoder.encode(clampedExplicitHide, base.model.name).at(3).at(16)
+        assertEquals(0, clampedHideWire.at(0).integer)
+        assertEquals(1, clampedHideWire.at(3).integer)
+
+        val flashBase = assertNotNull(Catalog.merge(emptyList()).resolve("pg-gemini-3-flash-preview"))
+        for ((protocol, raw) in listOf(
+            ApiProtocol.OPENAI to """{"messages":[{"role":"user","content":"test"}],"thinking":{"type":"disabled"}}""",
+            ApiProtocol.GEMINI to """{"contents":[{"parts":[{"text":"test"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"NONE"}}}""",
+        )) {
+            val gemini = RequestConversion.gemini(protocol, parseJson(raw) as JsonObject, flashBase, ThoughtSignatures())
+            val thinkingConfig = gemini["generationConfig"]["thinkingConfig"]
+            assertEquals(true, thinkingConfig["includeThoughts"].boolean)
+            assertEquals("MINIMAL", thinkingConfig["thinkingLevel"].text)
+            assertNull(thinkingConfig["thinkingBudget"].present)
+            val wire = WireEncoder.encode(gemini, flashBase.model.name).at(3).at(16)
+            assertEquals(1, wire.at(0).integer)
+            assertNull(wire.at(1).present)
+            assertEquals(4, wire.at(3).integer)
+        }
+
+        val legacyBase = ModelSpec("pg-gemini-2.5-flash", CatalogModel("gemini-2.5-flash", thinkingLevels = emptyList()))
+        for ((protocol, raw) in listOf(
+            ApiProtocol.OPENAI to """{"messages":[{"role":"user","content":"test"}],"reasoning_effort":"none"}""",
+            ApiProtocol.GEMINI to """{"contents":[{"parts":[{"text":"test"}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":0.0}}}""",
+            ApiProtocol.GEMINI to """{"contents":[{"parts":[{"text":"test"}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":"0"}}}""",
+        )) {
+            val legacyDisabled = RequestConversion.gemini(protocol, parseJson(raw) as JsonObject, legacyBase, ThoughtSignatures())
+            val legacyWire = WireEncoder.encode(legacyDisabled, legacyBase.model.name).at(3).at(16)
+            assertEquals(0, legacyWire.at(0).integer)
+            assertEquals(0, legacyWire.at(1).integer)
+            assertNull(legacyWire.at(3).present)
         }
     }
 
@@ -296,8 +348,13 @@ class ProtocolTest {
         assertNull(config("gemini-4-argon", "turbo")["thinkingLevel"].text)
         assertEquals(32_000, config("gemini-2.5-flash", "xhigh")["thinkingBudget"].integer)
         val disabled = config("gemini-4-neon", " none ")
-        assertEquals(false, disabled["includeThoughts"].boolean)
-        assertEquals(0, disabled["thinkingBudget"].integer)
+        assertEquals(true, disabled["includeThoughts"].boolean)
+        assertEquals("LOW", disabled["thinkingLevel"].text)
+        assertNull(disabled["thinkingBudget"].present)
+        val disabledLegacy = config("gemini-2.5-flash", " none ")
+        assertEquals(false, disabledLegacy["includeThoughts"].boolean)
+        assertEquals(0, disabledLegacy["thinkingBudget"].integer)
+        assertNull(disabledLegacy["thinkingLevel"].text)
 
         val explicit = parseJson("""{"messages":[{"role":"user","content":"test"}],"thinking_level":"MAX"}""") as JsonObject
         val spec = ModelSpec("gemini-4-neon", CatalogModel("gemini-4-neon"))
@@ -876,6 +933,45 @@ class ProtocolTest {
         }
     }
 
+    @Test fun bareWordToolResultsRemainQuotedStringsInUpstreamWirePayload() {
+        val modelSpec = ModelSpec("pg-gemini-4-argon-low", model("gemini-4-argon"), "LOW")
+        val signatures = ThoughtSignatures()
+        for (plain in listOf("连通成功！", "OK", "NaN", "Infinity", "0123", "[bare]", "{\"k\":bare}", ")]}'\n{\"a\":1}")) {
+            val raw = parseJson(
+                """{"model":"pg-gemini-4-argon-low","messages":[
+                    {"role":"user","content":"hi"},
+                    {"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"reply","arguments":"{\"x\":1}"}}]},
+                    {"role":"tool","tool_call_id":"call_1","name":"reply","content":${value(plain)}}
+                ]}""",
+            ) as JsonObject
+            val gemini = RequestConversion.gemini(ApiProtocol.OPENAI, raw, modelSpec, signatures)
+            val wireText = WireEncoder.encode(gemini, "gemini-4-argon").toString()
+            val reparsed = parseStrictJsonOrNull(wireText)
+            assertNotNull(reparsed, "Upstream wire body must remain strict RFC-8259 JSON for tool content: $plain")
+            val resultSlot = gemini["contents"].at(2)["parts"].at(0)["functionResponse"]["response"]["result"] as JsonPrimitive
+            assertTrue(resultSlot.isString, "Plain tool content must stay a JSON string: $plain")
+            assertEquals(plain, resultSlot.content)
+        }
+
+        // Valid JSON object / primitive tool outputs still decode structurally.
+        val structuredRaw = parseJson(
+            """{"model":"pg-gemini-4-argon-low","messages":[
+                {"role":"user","content":"hi"},
+                {"role":"assistant","tool_calls":[{"id":"call_2","type":"function","function":{"name":"reply","arguments":"{\"x\":1}"}}]},
+                {"role":"tool","tool_call_id":"call_2","name":"reply","content":"{\"status\":\"ok\",\"count\":3}"},
+                {"role":"tool","tool_call_id":"call_3","name":"reply","content":"42"},
+                {"role":"tool","tool_call_id":"call_4","name":"reply","content":"true"}
+            ]}""",
+        ) as JsonObject
+        val structuredGemini = RequestConversion.gemini(ApiProtocol.OPENAI, structuredRaw, modelSpec, signatures)
+        val parts = structuredGemini["contents"].at(2)["parts"].items
+        assertEquals("ok", parts[0]["functionResponse"]["response"]["status"].text)
+        assertEquals(3, parts[0]["functionResponse"]["response"]["count"].integer)
+        assertEquals(42, parts[1]["functionResponse"]["response"]["result"].integer)
+        assertEquals(true, parts[2]["functionResponse"]["response"]["result"].boolean)
+        assertNotNull(parseStrictJsonOrNull(WireEncoder.encode(structuredGemini, "gemini-4-argon").toString()))
+    }
+
     @Test fun contentDigestMatchesOfficialPartSelection() {
         assertEquals(shaHex("SHA-256", ""), WireEncoder.contentDigest(JsonArray(emptyList())))
         val body = parseJson(
@@ -895,6 +991,29 @@ class ProtocolTest {
         ) as JsonObject
         val wire = WireEncoder.encode(body, "gemini-4-neon")
         assertEquals(shaHex("SHA-256", "hello AQID drive-doc-id    done"), WireEncoder.contentDigest(wire))
+    }
+
+    @Test fun emptyAndShortUsageArraysDecodeWithoutIndexOutOfBounds() = runBlocking {
+        assertNull(Usage.decode(JsonArray(emptyList())))
+        assertNull(Usage.decode(parseJson("[null,null]")))
+        val partial = assertNotNull(Usage.decode(parseJson("[null,null,null,null,null,null,null,7]")))
+        assertEquals(7L, partial.tools)
+        assertEquals(7L, partial.total)
+
+        val firstFrame = wire(
+            0 to wireList(wire(0 to wireList(wireList(wire(1 to value("hello"))), value("model")))),
+            2 to JsonArray(emptyList()),
+        )
+        val secondFrame = wire(
+            0 to wireList(wire(0 to wireList(wireList(wire(1 to value(" world"))), value("model")), 1 to value(1))),
+            2 to wireList(null, null),
+        )
+        val chunks = mutableListOf<GenerationChunk>()
+        WireDecoder().consume(batch(firstFrame, secondFrame).byteInputStream()) { chunks.add(it) }
+        assertEquals(2, chunks.size)
+        assertNull(chunks[0].usage)
+        assertNull(chunks[1].usage)
+        assertEquals("STOP", chunks[1].finish)
     }
 
     private fun model(name: String, continuationLimit: Long? = null) = CatalogModel(name, outputLimit = 32_768, continuationLimit = continuationLimit)

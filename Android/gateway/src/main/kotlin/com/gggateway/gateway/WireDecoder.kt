@@ -34,7 +34,7 @@ internal data class Usage(
         fun decode(raw: JsonElement?): Usage? {
             if (raw !is JsonArray) return null
             fun at(index: Int) = raw.at(index).long?.coerceAtLeast(0) ?: 0L
-            if (listOf(0, 1, 2, 3, 7, 9).none { raw[it].long != null }) return null
+            if (listOf(0, 1, 2, 3, 7, 9).none { raw.at(it).long != null }) return null
             val input = at(0)
             val output = at(1)
             val tools = at(7)

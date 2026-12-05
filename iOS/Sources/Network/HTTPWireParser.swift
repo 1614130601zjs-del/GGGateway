@@ -360,10 +360,17 @@ enum LocalBrowserAccess {
         } ?? (site != "cross-site" && site != "same-site")
         guard !sameOrigin else { return nil }
 
-        guard hasAPIKey, let origin, isWebOrigin(origin) else {
+        guard hasAPIKey, let origin, origin == "null" || isWebOrigin(origin) else {
             throw HTTPRequestError(status: 403, message: "Cross-origin request denied")
         }
         return origin
+    }
+
+    static func allowsPrivateNetwork(for headers: [String: String], origin: String?) -> Bool {
+        guard origin != nil else { return false }
+        return headers["access-control-request-private-network"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() == "true"
     }
 
     static func isAllowedHost(_ host: String, port: UInt16, allowLANAccess: Bool) -> Bool {

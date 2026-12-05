@@ -97,6 +97,26 @@ enum JSONValue: Codable, Equatable, Sendable {
         }
     }
 
+    var protoIntValue: Int? {
+        switch self {
+        case .int, .double:
+            return intValue
+        case .string(let raw):
+            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty,
+                  text.range(of: #"^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$"#, options: .regularExpression) != nil else {
+                return nil
+            }
+            if let exact = Int(text) { return exact }
+            guard let d = Double(text), d.isFinite, d.rounded() == d, let exact = Int(exactly: d) else {
+                return nil
+            }
+            return exact
+        default:
+            return nil
+        }
+    }
+
     var int64Value: Int64? {
         switch self {
         case .int(let i): return i

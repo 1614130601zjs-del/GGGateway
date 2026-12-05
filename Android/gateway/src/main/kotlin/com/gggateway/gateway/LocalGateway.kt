@@ -179,8 +179,8 @@ class LocalGateway(
         }
         val server = embeddedServer(GatewayCio, listenerConfig) {
             connector { host = address; this.port = port }
-            reuseAddress = true
             connectionIdleTimeoutSeconds = 1_830
+            reuseAddress = true
         }
         try {
             withContext(Dispatchers.IO) {
@@ -223,6 +223,9 @@ class LocalGateway(
                 if (origin != null) {
                     call.response.header(HttpHeaders.AccessControlAllowMethods, "GET, POST, OPTIONS")
                     call.response.header(HttpHeaders.AccessControlAllowHeaders, "*, Authorization")
+                    if (call.request.headers["Access-Control-Request-Private-Network"]?.trim().equals("true", ignoreCase = true)) {
+                        call.response.header("Access-Control-Allow-Private-Network", "true")
+                    }
                 } else call.response.header(HttpHeaders.Allow, "GET, POST, OPTIONS")
                 call.respondText("", status = HttpStatusCode.NoContent)
                 return
@@ -668,6 +671,7 @@ class LocalGateway(
         if (origin == null && site !in setOf("same-site", "cross-site")) return null
         val expectedHost = if (port == 80) host.removeSuffix(":80") else host
         if (origin.equals("http://$expectedHost", true)) return null
+        if (origin == "null") return "null"
         val uri = origin?.let { runCatching { URI(it) }.getOrNull() }
         if (uri?.scheme !in setOf("http", "https") || uri?.host.isNullOrBlank() || uri?.userInfo != null ||
             !uri?.path.isNullOrEmpty() || uri?.query != null || uri?.fragment != null) throw GatewayFailure(403, "Cross-origin request denied")

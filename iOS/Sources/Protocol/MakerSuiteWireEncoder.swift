@@ -327,7 +327,7 @@ enum MakerSuiteWireEncoder {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .uppercased()
         let level = thinkingLevelCodes[levelText]
-        let budget = thinking["thinkingBudget"]?.int64Value ?? thinking["thinking_budget"]?.int64Value
+        let budget = (thinking["thinkingBudget"]?.protoIntValue ?? thinking["thinking_budget"]?.protoIntValue).map(Int64.init)
         let mode: JSONValue? = include.map { flag in
             .int((flag && (level != nil || budget != 0)) ? 1 : 0)
         }

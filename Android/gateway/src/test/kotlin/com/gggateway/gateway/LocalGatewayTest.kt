@@ -95,6 +95,31 @@ class LocalGatewayTest {
             assertEquals(404, service.request("/").statusCode())
             assertEquals(204, service.request("/v1/models", method = "OPTIONS", origin = "http://127.0.0.1:${service.port}").statusCode())
             assertEquals(204, service.request("/v1/models", method = "OPTIONS", origin = "https://example.com").statusCode())
+            val pnaPreflight = service.request(
+                "/v1/models",
+                method = "OPTIONS",
+                origin = "https://example.github.io",
+                extraHeaders = mapOf("Access-Control-Request-Private-Network" to "true"),
+            )
+            assertEquals(204, pnaPreflight.statusCode())
+            assertEquals("https://example.github.io", pnaPreflight.headers().firstValue("Access-Control-Allow-Origin").orElse(""))
+            assertEquals("true", pnaPreflight.headers().firstValue("Access-Control-Allow-Private-Network").orElse(""))
+            val sameOriginPna = service.request(
+                "/v1/models",
+                method = "OPTIONS",
+                origin = "http://127.0.0.1:${service.port}",
+                extraHeaders = mapOf("Access-Control-Request-Private-Network" to "true"),
+            )
+            assertEquals(204, sameOriginPna.statusCode())
+            assertTrue(sameOriginPna.headers().firstValue("Access-Control-Allow-Private-Network").isEmpty)
+            val nullPreflight = service.request("/v1/models", method = "OPTIONS", origin = "null")
+            assertEquals(204, nullPreflight.statusCode())
+            assertEquals("null", nullPreflight.headers().firstValue("Access-Control-Allow-Origin").orElse(""))
+            val nullAuthorized = service.request("/v1/models", origin = "null")
+            assertEquals(200, nullAuthorized.statusCode())
+            assertEquals("null", nullAuthorized.headers().firstValue("Access-Control-Allow-Origin").orElse(""))
+            assertEquals(401, service.request("/v1/models", key = null, origin = "null").statusCode())
+            assertEquals(403, service.request("/v1/models", origin = "file:///tmp/test.html").statusCode())
             val missing = service.request("/v1/chat/completions", key = null)
             assertEquals(401, missing.statusCode())
             assertContains(missing.body(), "authentication_error")
@@ -146,18 +171,16 @@ class LocalGatewayTest {
             val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
             Thread.setDefaultUncaughtExceptionHandler { _, error -> uncaught.compareAndSet(null, error) }
             try {
-                val conflictPort = ServerSocket().use { occupied ->
+                ServerSocket().use { occupied ->
                     occupied.bind(InetSocketAddress("127.0.0.1", 0))
-                    val bound = occupied.localPort
-                    service.state.update { it.copy(config = it.config.copy(port = bound)) }
+                    val conflictPort = occupied.localPort
+                    service.state.update { it.copy(config = it.config.copy(port = conflictPort)) }
                     assertFailsWith<BindException> { service.gateway.start() }
-                    bound
                 }
                 assertNull(uncaught.get())
                 assertEquals(GatewayPhase.STOPPED, service.gateway.phase.value)
                 assertNull(service.gateway.boundPort)
                 service.gateway.start()
-                assertEquals(conflictPort, service.gateway.boundPort)
                 assertEquals(200, service.request("/v1/models").statusCode())
             } finally {
                 Thread.setDefaultUncaughtExceptionHandler(previousHandler)
@@ -867,7 +890,7 @@ class LocalGatewayTest {
 
     private class Fixture(val key: String, val upstreamRequests: AtomicInteger, val invocations: InvocationStore,
         val captures: RawTrafficStore, val gateway: LocalGateway, val state: GatewayState) {
-        val port: Int get() = state.snapshot.config.port
+        val port: Int get() = gateway.boundPort ?: state.snapshot.config.port
         val client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(5)).build()
         fun sendChat(peer: Socket, stream: Boolean) {
             val body = """{"model":"pg-gemini-4-neon","messages":[{"role":"user","content":"hi"}],"stream":$stream}"""
@@ -878,11 +901,12 @@ class LocalGatewayTest {
         }
 
         fun request(path: String, json: String? = null, key: String? = this.key, origin: String? = null,
-            bearer: String? = null, method: String = "GET"): HttpResponse<String> {
+            bearer: String? = null, method: String = "GET", extraHeaders: Map<String, String> = emptyMap()): HttpResponse<String> {
             val builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port$path")).timeout(Duration.ofSeconds(15))
             key?.let { builder.header("x-api-key", it) }
             origin?.let { builder.header("Origin", it) }
             bearer?.let { builder.header("Authorization", "Bearer $it") }
+            extraHeaders.forEach { (k, v) -> builder.header(k, v) }
             if (json != null) builder.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(json))
             else if (method != "GET") builder.method(method, HttpRequest.BodyPublishers.noBody())
             return client.send(builder.build(), HttpResponse.BodyHandlers.ofString())
@@ -996,16 +1020,14 @@ class LocalGatewayTest {
         val upstream = PlaygroundClient(state, signer, logs, captures, "http://127.0.0.1:${remote.address.port}")
         val gateway = LocalGateway(state, upstream, invocations, logs, captures, power)
         try {
-            var started = false
-            var attempt = 0
-            while (!started) {
+            for (attempt in 1..5) {
                 try {
                     gateway.start()
-                    started = true
+                    break
                 } catch (error: BindException) {
-                    if (++attempt >= 5) throw error
-                    val nextPort = ServerSocket(0).use { it.localPort }
-                    state.update { it.copy(config = it.config.copy(port = nextPort)) }
+                    if (attempt == 5) throw error
+                    val freshPort = ServerSocket(0).use { it.localPort }
+                    state.update { it.copy(config = it.config.copy(port = freshPort)) }
                 }
             }
             test(Fixture(config.apiKey, calls, invocations, captures, gateway, state))

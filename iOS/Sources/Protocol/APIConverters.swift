@@ -836,9 +836,9 @@ enum APIConverters {
         let rawLevel = thinking["thinkingLevel"]?.stringValue ?? thinking["thinking_level"]?.stringValue
         thinking.removeValue(forKey: "thinking_level")
         let upperLevel = rawLevel?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        let explicitBudget = thinking["thinkingBudget"]?.intValue ?? thinking["thinking_budget"]?.intValue
+        let explicitBudget = thinking["thinkingBudget"]?.protoIntValue ?? thinking["thinking_budget"]?.protoIntValue
         thinking.removeValue(forKey: "thinking_budget")
-        if let explicitBudget, thinking["thinkingBudget"] == nil {
+        if let explicitBudget {
             thinking["thinkingBudget"] = .int(Int64(explicitBudget))
         }
         let explicitlyDisabled = upperLevel == "NONE" || explicitBudget == 0
@@ -847,9 +847,14 @@ enum APIConverters {
             thinking["thinkingLevel"] = .string(spec.clampThinkingLevel(suffixLevel) ?? suffixLevel)
             thinking.removeValue(forKey: "thinkingBudget")
         } else if explicitlyDisabled {
-            thinking.removeValue(forKey: "thinkingLevel")
-            thinking["includeThoughts"] = .bool(false)
-            thinking["thinkingBudget"] = .int(0)
+            if let lowestLevel = spec.effectiveThinkingLevels.first {
+                thinking["thinkingLevel"] = .string(lowestLevel)
+                thinking.removeValue(forKey: "thinkingBudget")
+            } else {
+                thinking.removeValue(forKey: "thinkingLevel")
+                thinking["includeThoughts"] = .bool(false)
+                thinking["thinkingBudget"] = .int(0)
+            }
         } else if let upperLevel {
             if let clamped = spec.clampThinkingLevel(upperLevel) {
                 thinking["thinkingLevel"] = .string(clamped)
@@ -890,12 +895,12 @@ enum APIConverters {
         ].compactMap { $0 }.first
 
         let budgetVal: Int? = [
-            obj["thinking_budget"]?.intValue,
-            obj["thinkingBudget"]?.intValue,
-            extra["thinking_budget"]?.intValue,
-            extra["thinkingBudget"]?.intValue,
-            extraGoogleThinking["thinking_budget"]?.intValue,
-            extraGoogleThinking["thinkingBudget"]?.intValue
+            obj["thinking_budget"]?.protoIntValue,
+            obj["thinkingBudget"]?.protoIntValue,
+            extra["thinking_budget"]?.protoIntValue,
+            extra["thinkingBudget"]?.protoIntValue,
+            extraGoogleThinking["thinking_budget"]?.protoIntValue,
+            extraGoogleThinking["thinkingBudget"]?.protoIntValue
         ].compactMap { $0 }.first
 
         let effortVal: String? = [
@@ -907,50 +912,73 @@ enum APIConverters {
 
         var controlKey: String?
         var controlVal: JSONValue?
+        let lowestLevel = spec.effectiveThinkingLevels.first
 
         if let thinking = obj["thinking"]?.objectValue ?? extra["thinking"]?.objectValue {
             let t = (thinking["type"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if t == "disabled" {
-                controlKey = "thinkingBudget"
-                controlVal = .int(0)
-                includeThoughts = false
-            } else if t == "enabled" {
-                if let b = thinking["budget_tokens"]?.intValue ?? thinking["budgetTokens"]?.intValue {
+                if let lowestLevel {
+                    controlKey = "thinkingLevel"
+                    controlVal = .string(lowestLevel)
+                    if includeThoughts == nil { includeThoughts = true }
+                } else {
                     controlKey = "thinkingBudget"
-                    controlVal = .int(Int64(b))
+                    controlVal = .int(0)
+                    includeThoughts = false
+                }
+            } else if t == "enabled" {
+                if let b = thinking["budget_tokens"]?.protoIntValue ?? thinking["budgetTokens"]?.protoIntValue {
+                    if b == 0, let lowestLevel {
+                        controlKey = "thinkingLevel"
+                        controlVal = .string(lowestLevel)
+                        if includeThoughts == nil { includeThoughts = true }
+                    } else {
+                        controlKey = "thinkingBudget"
+                        controlVal = .int(Int64(b))
+                        if includeThoughts == nil { includeThoughts = b != 0 }
+                    }
                 } else if spec.supportsThinkingLevelControl {
                     controlKey = "thinkingLevel"
                     let defaultLevel = spec.supportsThinkingLevel("HIGH") ? "HIGH" : (spec.effectiveThinkingLevels.last ?? "HIGH")
                     controlVal = .string(defaultLevel)
+                    if includeThoughts == nil { includeThoughts = true }
                 } else {
                     controlKey = "thinkingBudget"
                     controlVal = .int(1024)
+                    if includeThoughts == nil { includeThoughts = true }
                 }
-                if includeThoughts == nil { includeThoughts = true }
             } else if t == "adaptive" {
                 let eff = effortVal ?? "high"
                 let mapped = mapEffortToControl(eff, spec: spec)
                 controlKey = mapped.key
                 controlVal = mapped.val
-                if includeThoughts == nil && mapped.key != nil { includeThoughts = true }
+                if includeThoughts == nil && mapped.key != nil {
+                    includeThoughts = mapped.key == "thinkingLevel" || mapped.val != .int(0)
+                }
             }
         } else if let rawLevel {
             let mapped = mapEffortToControl(rawLevel, spec: spec)
             controlKey = mapped.key
             controlVal = mapped.val
             if includeThoughts == nil && mapped.key != nil {
-                includeThoughts = rawLevel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "none"
+                includeThoughts = mapped.key == "thinkingLevel" || mapped.val != .int(0)
             }
         } else if let budget = budgetVal {
-            controlKey = "thinkingBudget"
-            controlVal = .int(Int64(budget))
-            if includeThoughts == nil { includeThoughts = budget != 0 }
+            if budget == 0, let lowestLevel {
+                controlKey = "thinkingLevel"
+                controlVal = .string(lowestLevel)
+                if includeThoughts == nil { includeThoughts = true }
+            } else {
+                controlKey = "thinkingBudget"
+                controlVal = .int(Int64(budget))
+                if includeThoughts == nil { includeThoughts = budget != 0 }
+            }
         } else if let effort = effortVal {
             let mapped = mapEffortToControl(effort, spec: spec)
             controlKey = mapped.key
             controlVal = mapped.val
             if includeThoughts == nil && mapped.key != nil {
-                includeThoughts = effort.lowercased() != "none"
+                includeThoughts = mapped.key == "thinkingLevel" || mapped.val != .int(0)
             }
         }
 
@@ -969,7 +997,12 @@ enum APIConverters {
 
     private static func mapEffortToControl(_ effort: String, spec: PlaygroundModelSpec) -> (key: String?, val: JSONValue?) {
         let lower = effort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower == "none" { return ("thinkingBudget", .int(0)) }
+        if lower == "none" {
+            if let lowestLevel = spec.effectiveThinkingLevels.first {
+                return ("thinkingLevel", .string(lowestLevel))
+            }
+            return ("thinkingBudget", .int(0))
+        }
         if spec.supportsThinkingLevelControl {
             if let clamped = spec.clampThinkingLevel(lower) {
                 return ("thinkingLevel", .string(clamped))

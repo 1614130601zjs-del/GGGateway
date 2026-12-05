@@ -40,10 +40,11 @@ internal object RequestConversion {
         val thinking = (config.remove("thinkingConfig").present ?: config.remove("thinking_config")).fields.toMutableMap()
         if (thinking["includeThoughts"].boolean == null) thinking["includeThoughts"] = requireNotNull(value(true))
         val requestedLevel = (thinking.remove("thinkingLevel").text ?: thinking.remove("thinking_level").text)?.trim()?.uppercase()
-        thinking.remove("thinking_budget")?.integer?.let {
-            if (thinking["thinkingBudget"] == null) thinking["thinkingBudget"] = requireNotNull(value(it))
+        val aliasBudget = thinking.remove("thinking_budget")?.wholeInt
+        val budget = thinking["thinkingBudget"].wholeInt ?: aliasBudget
+        if (budget != null) {
+            thinking["thinkingBudget"] = requireNotNull(value(budget))
         }
-        val budget = thinking["thinkingBudget"].integer
         val suffixLevel = spec.thinking
         val explicitlyDisabled = requestedLevel == "NONE" || budget == 0
         if (suffixLevel != null) {
@@ -55,8 +56,14 @@ internal object RequestConversion {
                 legacyThinkingBudget(suffixLevel)?.let { thinking["thinkingBudget"] = requireNotNull(value(it)) }
             }
         } else if (explicitlyDisabled) {
-            thinking["includeThoughts"] = requireNotNull(value(false))
-            thinking["thinkingBudget"] = requireNotNull(value(0))
+            val lowestLevel = spec.model.effectiveThinkingLevels.firstOrNull()
+            if (lowestLevel != null) {
+                thinking["thinkingLevel"] = requireNotNull(value(lowestLevel))
+                thinking.remove("thinkingBudget")
+            } else {
+                thinking["includeThoughts"] = requireNotNull(value(false))
+                thinking["thinkingBudget"] = requireNotNull(value(0))
+            }
         } else if (spec.model.supportsThinkingLevelControl) {
             val resolved = requestedLevel?.let(spec.model::clampThinkingLevel)
             if (resolved != null) {
@@ -103,7 +110,7 @@ internal object RequestConversion {
                     val id = tool["id"].text.orEmpty()
                     if (id.isNotEmpty()) namesById[id] = name
                     val args = tool["function"]["arguments"]
-                    val parsed = args as? JsonObject ?: args.text?.let { runCatching { parseJson(it) as? JsonObject }.getOrNull() }
+                    val parsed = args as? JsonObject ?: args.text?.let { parseStrictJsonOrNull(it) as? JsonObject }
                     add(functionCall(name, id, parsed))
                 }
             }
@@ -164,7 +171,7 @@ internal object RequestConversion {
     private fun toolResult(id: String, name: String, body: JsonElement?): List<JsonObject> {
         val input = if (body is JsonArray) value(textParts(body).joinToString("\n")) else body.present
         val string = input.text
-        val parsed = string?.takeIf(String::isNotBlank)?.let { runCatching { parseJson(it) }.getOrNull() } ?: input
+        val parsed = string?.takeIf(String::isNotBlank)?.let(::parseStrictJsonOrNull) ?: input
         val response = parsed as? JsonObject ?: objectOf("result" to (parsed ?: value("")))
         val media = openAIContent(body).filter { it["inlineData"] != null }
         return listOf(objectOf("functionResponse" to objectOf("name" to value(name), "id" to value(id.takeIf(String::isNotEmpty)), "response" to response))) + media
@@ -177,17 +184,24 @@ internal object RequestConversion {
         val explicit = request["thinking"].present ?: extra["thinking"]
         val type = explicit["type"].text?.trim()?.lowercase()
         val level = candidates.firstNotNullOfOrNull { it["thinking_level"].text ?: it["thinkingLevel"].text }
-        val budget = candidates.firstNotNullOfOrNull { it["thinking_budget"].integer ?: it["thinkingBudget"].integer }
+        val budget = candidates.firstNotNullOfOrNull { it["thinking_budget"].wholeInt ?: it["thinkingBudget"].wholeInt }
         val include = candidates.firstNotNullOfOrNull { it["include_thoughts"].boolean ?: it["includeThoughts"].boolean }
         val effort = candidates.firstNotNullOfOrNull { it["reasoning_effort"].text ?: it["reasoning"]["effort"].text }
         if (spec.thinking != null) {
             return objectOf("includeThoughts" to value(include ?: true))
         }
         val supportsLevels = spec.model.supportsThinkingLevelControl
+        val lowestLevel = spec.model.effectiveThinkingLevels.firstOrNull()
 
         fun control(raw: String): JsonObject {
             val normalized = raw.trim().uppercase()
-            if (normalized == "NONE") return objectOf("includeThoughts" to value(false), "thinkingBudget" to value(0))
+            if (normalized == "NONE") {
+                return if (lowestLevel != null) {
+                    objectOf("includeThoughts" to value(include ?: true), "thinkingLevel" to value(lowestLevel))
+                } else {
+                    objectOf("includeThoughts" to value(false), "thinkingBudget" to value(0))
+                }
+            }
             if (supportsLevels) {
                 val resolvedLevel = spec.model.clampThinkingLevel(normalized)
                 return objectOf("includeThoughts" to value(include ?: true), "thinkingLevel" to value(resolvedLevel))
@@ -199,8 +213,10 @@ internal object RequestConversion {
         return when {
             type == "disabled" -> control("none")
             type == "enabled" -> {
-                val tokens = explicit["budget_tokens"].integer ?: explicit["budgetTokens"].integer
-                if (tokens == null && supportsLevels) {
+                val tokens = explicit["budget_tokens"].wholeInt ?: explicit["budgetTokens"].wholeInt
+                if (tokens == 0 && lowestLevel != null) {
+                    objectOf("includeThoughts" to value(include ?: true), "thinkingLevel" to value(lowestLevel))
+                } else if (tokens == null && supportsLevels) {
                     control(if (spec.model.supportsThinkingVariant("HIGH")) "high" else spec.model.effectiveThinkingLevels.last())
                 } else {
                     objectOf("includeThoughts" to value(include ?: (tokens != 0)), "thinkingBudget" to value(tokens ?: 1024))
@@ -209,7 +225,11 @@ internal object RequestConversion {
             type == "adaptive" -> control(effort ?: "high")
             hasThinkingObject -> objectOf("includeThoughts" to value(include ?: true))
             level != null -> control(level)
-            budget != null -> objectOf("includeThoughts" to value(include ?: (budget != 0)), "thinkingBudget" to value(budget))
+            budget != null -> if (budget == 0 && lowestLevel != null) {
+                objectOf("includeThoughts" to value(include ?: true), "thinkingLevel" to value(lowestLevel))
+            } else {
+                objectOf("includeThoughts" to value(include ?: (budget != 0)), "thinkingBudget" to value(budget))
+            }
             effort != null -> control(effort)
             else -> objectOf("includeThoughts" to value(include ?: true))
         }

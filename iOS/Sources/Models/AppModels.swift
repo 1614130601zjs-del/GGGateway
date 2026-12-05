@@ -147,6 +147,7 @@ struct ProxyConfig: Codable, Equatable, Sendable {
     var port: UInt16 = 18080
     var bindIPv6Loopback: Bool = true
     var allowLANAccess: Bool = false
+    var compatibleRoutes: Bool = true
     var localAPIKey: String = ""
     var keepAliveEnabled: Bool = true
     var keepAliveMode: KeepAliveMode = .silentAudio
@@ -175,7 +176,7 @@ struct ProxyConfig: Codable, Equatable, Sendable {
     static let activeWebViewRange = 1...4
 
     enum CodingKeys: String, CodingKey {
-        case port, bindIPv6Loopback, allowLANAccess, localAPIKey, keepAliveEnabled
+        case port, bindIPv6Loopback, allowLANAccess, compatibleRoutes, localAPIKey, keepAliveEnabled
         case keepAliveMode, hasAcceptedLocationKeepAliveDisclosure
         case upstreamProxyHint, rawCaptureEnabled
         case retainInvocationHistory, invocationMaxStorageMB, invocationRetentionDays
@@ -193,6 +194,7 @@ struct ProxyConfig: Codable, Equatable, Sendable {
         port = try c.decodeIfPresent(UInt16.self, forKey: .port) ?? 18080
         bindIPv6Loopback = try c.decodeIfPresent(Bool.self, forKey: .bindIPv6Loopback) ?? true
         allowLANAccess = try c.decodeIfPresent(Bool.self, forKey: .allowLANAccess) ?? false
+        compatibleRoutes = try c.decodeIfPresent(Bool.self, forKey: .compatibleRoutes) ?? Self.default.compatibleRoutes
         localAPIKey = LocalAPIKey.normalized(try c.decodeIfPresent(String.self, forKey: .localAPIKey) ?? "")
         keepAliveEnabled = try c.decodeIfPresent(Bool.self, forKey: .keepAliveEnabled) ?? Self.default.keepAliveEnabled
         keepAliveMode = (try? c.decode(String.self, forKey: .keepAliveMode))
@@ -570,6 +572,21 @@ struct PlaygroundModelSpec: Identifiable, Hashable, Sendable {
     func supportsThinkingLevel(_ level: String) -> Bool {
         effectiveThinkingLevels.contains(level.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())
     }
+
+    func clampThinkingLevel(_ level: String) -> String? {
+        let supported = effectiveThinkingLevels
+        guard !supported.isEmpty else { return nil }
+        let normalized = level.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if supported.contains(normalized) { return normalized }
+        guard let rank = PlaygroundModelCatalog.thinkingLevelRank(normalized) else { return nil }
+        let ranked = supported.compactMap { candidate in
+            PlaygroundModelCatalog.thinkingLevelRank(candidate).map { (candidate, $0) }
+        }
+        guard let lowest = ranked.first, let highest = ranked.last else { return nil }
+        if rank < lowest.1 { return lowest.0 }
+        if rank > highest.1 { return highest.0 }
+        return ranked.min { abs($0.1 - rank) < abs($1.1 - rank) }?.0
+    }
 }
 
 enum PlaygroundModelCatalog {
@@ -602,16 +619,28 @@ enum PlaygroundModelCatalog {
         ("-xhigh", "XHIGH")
     ]
 
+    static func thinkingLevelRank(_ level: String) -> Int? {
+        switch level.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+        case "MINIMAL": return 0
+        case "LOW": return 1
+        case "MEDIUM": return 2
+        case "HIGH": return 3
+        case "XHIGH": return 4
+        case "MAX": return 5
+        default: return nil
+        }
+    }
+
     static func fallbackThinkingLevels(for upstreamModel: String) -> [String] {
         let lower = upstreamModel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch lower {
         case "gemini-4-hydrogen", "gemini-4-neon":
-            return ["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"]
-        case "gemini-4-carbon":
-            return ["LOW", "MEDIUM", "HIGH"]
+            return ["LOW", "MEDIUM", "HIGH", "XHIGH"]
+        case "gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash":
+            return ["MINIMAL", "LOW", "MEDIUM", "HIGH"]
         default:
             if lower.hasPrefix("gemini-3") || lower.hasPrefix("gemini-4") {
-                return ["MINIMAL", "LOW", "MEDIUM", "HIGH"]
+                return ["LOW", "MEDIUM", "HIGH"]
             }
             return []
         }

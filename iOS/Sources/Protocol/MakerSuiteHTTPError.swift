@@ -42,7 +42,8 @@ struct MakerSuiteHTTPError: Sendable {
         self.statusCode = statusCode
         self.rawBody = rawBody
         let value = Self.parseBody(rawBody)
-        let status = value?.arrayValue?.first { $0[0]?.intValue != nil && $0[1]?.stringValue != nil }
+        let status = (value?[0]?.intValue != nil && value?[1]?.stringValue != nil ? value : nil)
+            ?? value?.arrayValue?.first { $0[0]?.intValue != nil && $0[1]?.stringValue != nil }
         let error = value?["error"]
         rpcStatus = error?["status"]?.stringValue ?? Self.rpcStatusName(status?[0]?.intValue)
         let details = status?[2]?.arrayValue ?? error?["details"]?.arrayValue ?? []

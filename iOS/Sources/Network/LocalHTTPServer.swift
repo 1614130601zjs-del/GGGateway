@@ -481,11 +481,12 @@ final class LocalHTTPServer: ObservableObject {
                 for: head, port: port, hasAPIKey: hasLocalAPIKey, allowLANAccess: effectiveAllowLANAccess
             )
             let headRequest = head.request(body: Data())
+            let effectivePath = GatewayRoutePath.canonical(headRequest.path, compatible: config.compatibleRoutes)
             if headRequest.method != "OPTIONS", !validateLocalAuth(headRequest) {
                 await LocalBrowserAccess.$allowedOrigin.withValue(origin) {
                     await sendJSON(
                         connection, status: 401,
-                        value: ClientAPIError.response(kind: protocolKind(for: headRequest), status: 401, message: "Invalid local API key")
+                        value: ClientAPIError.response(kind: ClientAPIError.inferredProtocolKind(path: effectivePath), status: 401, message: "Invalid local API key")
                     )
                 }
                 return
@@ -496,7 +497,7 @@ final class LocalHTTPServer: ObservableObject {
             let request = head.request(body: try await parser.readBody(head))
             try Task.checkCancellation()
             let isGeneration = request.method == "POST"
-                && (request.path == "/v1/chat/completions" || parseGeminiActionPath(request.path) != nil)
+                && (effectivePath == "/v1/chat/completions" || GatewayRoutePath.parseGeminiAction(effectivePath) != nil)
             let disconnectWatch = isGeneration ? ClientDisconnectWatch() : nil
             Self.observePeerClosure(connection, watch: disconnectWatch)
             let routeOrigin = try LocalBrowserAccess.origin(
@@ -504,7 +505,7 @@ final class LocalHTTPServer: ObservableObject {
             )
             await ClientDisconnectWatch.$current.withValue(disconnectWatch) {
                 await LocalBrowserAccess.$allowedOrigin.withValue(routeOrigin) {
-                    await route(request, connection: connection, listenerID: listenerID)
+                    await route(request, effectivePath: effectivePath, connection: connection, listenerID: listenerID)
                 }
             }
         } catch let error as HTTPRequestError where !Task.isCancelled {
@@ -560,28 +561,24 @@ final class LocalHTTPServer: ObservableObject {
         config.allowLANAccess && hasLocalAPIKey
     }
 
-    private func protocolKind(for req: ParsedHTTPRequest) -> APIProtocolKind {
-        ClientAPIError.inferredProtocolKind(path: req.path)
-    }
-
-    private func route(_ req: ParsedHTTPRequest, connection: NWConnection, listenerID: UUID) async {
+    private func route(_ req: ParsedHTTPRequest, effectivePath: String, connection: NWConnection, listenerID: UUID) async {
         if req.method == "OPTIONS" {
             await sendRaw(connection, status: 204, statusText: "No Content", contentType: "text/plain", body: Data())
             return
         }
 
-        let kind = protocolKind(for: req)
+        let kind = ClientAPIError.inferredProtocolKind(path: effectivePath)
         if !validateLocalAuth(req) {
             await rejectRequest(req, connection: connection, kind: kind, status: 401, message: "Invalid local API key")
             return
         }
 
-        if req.method == "GET" && (req.path == "/v1/models" || req.path == "/v1/models/") {
-            await handleModelList(req, kind: kind, connection: connection)
+        if req.method == "GET" && (effectivePath == "/v1/models" || effectivePath == "/v1/models/") {
+            await handleModelList(req, kind: .openAI, connection: connection)
             return
         }
 
-        if req.method == "GET" && (req.path == "/v1beta/models" || req.path == "/v1beta/models/") {
+        if req.method == "GET" && (effectivePath == "/v1beta/models" || effectivePath == "/v1beta/models/") {
             await handleModelList(req, kind: .gemini, connection: connection)
             return
         }
@@ -591,12 +588,12 @@ final class LocalHTTPServer: ObservableObject {
             return
         }
 
-        if req.method == "POST" && req.path == "/v1/chat/completions" {
+        if req.method == "POST" && effectivePath == "/v1/chat/completions" {
             await handleOpenAIChat(req, connection: connection, listenerID: listenerID)
             return
         }
 
-        if req.method == "POST", let geminiTarget = parseGeminiActionPath(req.path) {
+        if req.method == "POST", let geminiTarget = GatewayRoutePath.parseGeminiAction(effectivePath) {
             let sse = req.query["alt"]?.lowercased() == "sse"
             await handleGeminiNative(
                 req, modelName: geminiTarget.model, isStream: geminiTarget.isStream, sseFormat: sse,
@@ -1174,22 +1171,6 @@ final class LocalHTTPServer: ObservableObject {
             return true
         }
         return false
-    }
-
-    private func parseGeminiActionPath(_ path: String) -> (model: String, isStream: Bool)? {
-        let prefixes = ["/v1beta/models/", "/v1/models/"]
-        for prefix in prefixes where path.hasPrefix(prefix) {
-            let rest = String(path.dropFirst(prefix.count))
-            if rest.hasSuffix(":streamGenerateContent") {
-                let model = String(rest.dropLast(":streamGenerateContent".count))
-                return model.isEmpty ? nil : (model, true)
-            }
-            if rest.hasSuffix(":generateContent") {
-                let model = String(rest.dropLast(":generateContent".count))
-                return model.isEmpty ? nil : (model, false)
-            }
-        }
-        return nil
     }
 
     // MARK: - Raw TCP HTTP/1.1 Writing

@@ -1349,10 +1349,11 @@ final class WebViewSignerPool: ObservableObject {
         let id = UUID()
         await AccountSignerInstance.storeCookies(session.cookies, in: dataStore(for: id))
         let nextIndex = poolState.accounts.count + 1
-        let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanLabel = DiagnosticRedaction.looksLikeCookie(label) ? "" : DiagnosticRedaction.sanitizeAccountLabel(label)
+        let effectiveLabel = cleanLabel.isEmpty ? "账号 \(nextIndex)" : cleanLabel
         let profile = AccountProfile(
             id: id,
-            label: cleanLabel.isEmpty ? "账号 \(nextIndex)" : cleanLabel,
+            label: effectiveLabel,
             isEnabled: true,
             session: session
         )
@@ -1416,8 +1417,10 @@ final class WebViewSignerPool: ObservableObject {
     }
 
     func renameAccount(id: UUID, label: String) {
-        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let idx = poolState.accounts.firstIndex(where: { $0.id == id }) else { return }
+        guard !DiagnosticRedaction.looksLikeCookie(label) else { return }
+        let trimmed = DiagnosticRedaction.sanitizeAccountLabel(label)
+        guard !trimmed.isEmpty,
+              let idx = poolState.accounts.firstIndex(where: { $0.id == id }) else { return }
         poolState.accounts[idx].label = trimmed
         persistPool()
     }

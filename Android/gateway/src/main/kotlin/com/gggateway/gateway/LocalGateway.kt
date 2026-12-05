@@ -202,10 +202,11 @@ class LocalGateway(
 
     private suspend fun route(call: ApplicationCall, port: Int, id: Long) {
         val method = call.request.httpMethod
-        val path = call.request.path()
-        val protocol = ApiProtocol.infer(path)
-        val safePath = diagnosticField(path, 1024)
+        val rawPath = call.request.path()
         val config = state.snapshot.config
+        val path = GatewayRoutePath.canonical(rawPath, config.compatibleRoutes)
+        val protocol = ApiProtocol.infer(path)
+        val safePath = diagnosticField(rawPath, 1024)
         call.response.header(HttpHeaders.CacheControl, "no-store")
         try {
             val contentLength = try { validateRequestHeaders(call) } catch (error: GatewayFailure) {
@@ -264,9 +265,7 @@ class LocalGateway(
         }
     }
 
-    private val geminiTarget = Regex("^/v1(?:beta)?/models/([^/:]+):(generateContent|streamGenerateContent)$")
-
-    private fun target(path: String): MatchResult? = geminiTarget.matchEntire(path)
+    private fun target(path: String): MatchResult? = GatewayRoutePath.parseGeminiAction(path)
 
     private suspend fun invoke(call: ApplicationCall, protocol: ApiProtocol, path: String, safePath: String,
         query: Map<String, String>, catalog: Catalog, id: Long, contentLength: Long?) {
@@ -411,7 +410,7 @@ class LocalGateway(
         try {
             coroutineScope {
                 data class Message(val event: OutputEvent? = null, val failure: GatewayFailure? = null)
-                val messages = Channel<Message>(1)
+                val messages = Channel<Message>(32)
                 val producer = launch {
                     suspend fun emit(event: OutputEvent) { messages.send(Message(event = event)) }
                     try {
@@ -691,6 +690,72 @@ class LocalGateway(
 }
 
 private fun Throwable.isBindException(): Boolean = generateSequence(this) { it.cause }.take(8).any { it is BindException }
+
+internal object GatewayRoutePath {
+    private val geminiTarget = Regex("^/v1(?:beta)?/models/([^/:]+):(generateContent|streamGenerateContent)$")
+
+    fun parseGeminiAction(path: String): MatchResult? = geminiTarget.matchEntire(path)
+
+    fun canonical(rawPath: String, compatible: Boolean): String {
+        if (!compatible || !rawPath.startsWith("/")) return rawPath
+        val collapsed = collapseSlashes(rawPath)
+        if (collapsed.endsWith("/models")) {
+            return if (isGeminiModelListPath(collapsed)) "/v1beta/models" else "/v1/models"
+        }
+        if (collapsed.endsWith("/chat/completions")) return "/v1/chat/completions"
+        rewriteGeminiAction(collapsed)?.let { return it }
+        return collapsed
+    }
+
+    private fun isGeminiModelListPath(collapsed: String): Boolean {
+        val segments = collapsed.split('/')
+        for (i in segments.lastIndex - 1 downTo 1) {
+            when (segments[i]) {
+                "v1beta" -> return true
+                "v1" -> return false
+            }
+        }
+        return false
+    }
+
+    private fun collapseSlashes(path: String): String {
+        val out = StringBuilder(path.length)
+        var previousSlash = false
+        for (ch in path) {
+            if (ch == '/') {
+                if (!previousSlash) out.append('/')
+                previousSlash = true
+            } else {
+                out.append(ch)
+                previousSlash = false
+            }
+        }
+        if (out.length > 1 && out[out.length - 1] == '/') {
+            out.setLength(out.length - 1)
+        }
+        return out.toString()
+    }
+
+    private fun rewriteGeminiAction(collapsed: String): String? {
+        val action = when {
+            collapsed.endsWith(":streamGenerateContent") -> "streamGenerateContent"
+            collapsed.endsWith(":generateContent") -> "generateContent"
+            else -> return null
+        }
+        val lastSlash = collapsed.lastIndexOf('/')
+        if (lastSlash < 0) return null
+        val tail = collapsed.substring(lastSlash + 1)
+        val model = tail.substring(0, tail.length - action.length - 1)
+        if (model.isEmpty() || ':' in model) return null
+        val prefix = collapsed.substring(0, lastSlash)
+        return when {
+            prefix.endsWith("/v1beta/models") -> "/v1beta/models/$model:$action"
+            prefix.endsWith("/v1/models") -> "/v1/models/$model:$action"
+            prefix.endsWith("/models") -> "/v1beta/models/$model:$action"
+            else -> null
+        }
+    }
+}
 
 private fun parseIPv6Address(raw: String): Inet6Address? {
     val trimmed = raw.trim().removePrefix("[").removeSuffix("]").substringBefore('%')

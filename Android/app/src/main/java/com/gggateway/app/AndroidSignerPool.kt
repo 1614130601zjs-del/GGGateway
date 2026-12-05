@@ -23,7 +23,12 @@ import android.webkit.WebViewClient
 import androidx.webkit.CookieManagerCompat
 import androidx.webkit.Profile
 import androidx.webkit.ProfileStore
+import androidx.webkit.ServiceWorkerClientCompat
+import androidx.webkit.ServiceWorkerControllerCompat
+import androidx.webkit.UserAgentMetadata
+import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.gggateway.gateway.Account
 import com.gggateway.gateway.AccountCookieJar
 import com.gggateway.gateway.AccountCookieSource
@@ -37,6 +42,7 @@ import com.gggateway.gateway.CaptureSummary
 import com.gggateway.gateway.CapturedTraffic
 import com.gggateway.gateway.CookieImport
 import com.gggateway.gateway.CookieSeed
+import com.gggateway.gateway.DiagnosticRedaction
 import com.gggateway.gateway.GatewayFailure
 import com.gggateway.gateway.GatewayState
 import com.gggateway.gateway.LogLevel
@@ -102,7 +108,7 @@ class AndroidSignerPool(
     private val waaClient = WaaNetworkClient()
     private val waaCache = WaaInterpreterCache(app.cacheDir.resolve("waa-interpreters"))
     private val pages = LinkedHashMap<String, SignerPage>(8, 0.75f, true)
-    private val loginDrafts = mutableMapOf<String, LoginDraft>()
+    private val loginDrafts = ConcurrentHashMap<String, LoginDraft>()
     private val defaultBrowser = Mutex()
     private val displayPages = mutableMapOf<String, DisplayPage>()
     private val editing = ConcurrentHashMap<String, CredentialEdit>()
@@ -139,6 +145,18 @@ class AndroidSignerPool(
         val support = runCatching { WebViewSupport.detect(app) }.getOrDefault(WebViewSupport())
         detectedSupport.value = support
         if (support.available) {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_BASIC_USAGE)) {
+                // Unconditionally intercept default-profile Service Workers so legacy/compat WAA shells never leak
+                // network traffic even if a login page is open or after WebView upgrades to multi-profile.
+                runCatching {
+                    ServiceWorkerControllerCompat.getInstance().setServiceWorkerClient(
+                        object : ServiceWorkerClientCompat() {
+                            override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? =
+                                interceptCompatibilityShellRequest(request)
+                        },
+                    )
+                }
+            }
             val pkg = listOf(support.packageName, support.versionName).filter(String::isNotEmpty).joinToString("/")
                 .ifEmpty { "unknown" }
             val chrome = support.chromiumVersion.ifEmpty { "unknown" }
@@ -717,7 +735,14 @@ class AndroidSignerPool(
         previous: Account?, label: String, authUser: Int,
         source: AccountCookieSource = if (detectedSupport.value?.profiles == true) AccountCookieSource.PROFILE else AccountCookieSource.JAR,
     ): Account {
-        if (previous == null) return Account(label = label, authUser = authUser, cookieSource = source)
+        if (previous == null) {
+            val safeLabel = if (DiagnosticRedaction.looksLikeCookie(label)) {
+                "账号 ${state.snapshot.accounts.size + 1}"
+            } else {
+                DiagnosticRedaction.sanitizeAccountLabel(label).ifEmpty { "账号 ${state.snapshot.accounts.size + 1}" }
+            }
+            return Account(label = safeLabel, authUser = authUser, cookieSource = source)
+        }
         return previous.replaceLogin(false, authUser = authUser)
             .copy(profileId = UUID.randomUUID().toString(), cookieSource = source)
     }
@@ -966,6 +991,7 @@ class AndroidSignerPool(
                     setSupportMultipleWindows(false)
                     javaScriptCanOpenWindowsAutomatically = false
                     userAgentString = browserAgent
+                    alignWebViewClientIdentity(this, browserAgent)
                     if (login) {
                         useWideViewPort = true
                         setSupportZoom(true)
@@ -1050,7 +1076,8 @@ class AndroidSignerPool(
                 waaShellLoaded = false
                 waaScriptDigest = null
                 waaExpiresAt = 0L
-                view.loadDataWithBaseURL(url, WaaShellBridge.SHELL_HTML, "text/html", "utf-8", url)
+                val html = if (compatibilityShell) WaaShellBridge.COMPATIBILITY_SHELL_HTML else WaaShellBridge.SHELL_HTML
+                view.loadDataWithBaseURL(url, html, "text/html", "utf-8", url)
             } else {
                 view.loadUrl(url)
             }
@@ -1312,8 +1339,7 @@ class AndroidSignerPool(
                 return proof
             }
             if (!proof.startsWith('!')) {
-                val preview = proof.take(24).replace("\r", "\\r").replace("\n", "\\n")
-                val detail = if (proof.isEmpty()) "empty" else "len=${proof.length}, prefix=$preview"
+                val detail = WaaShellBridge.classifyInvalidProof(proof)
                 logs.log("Session", "[${account.label}] WAA snapshot 返回无效值（$detail）", LogLevel.WARN)
                 throw GatewayFailure(502, "WAA 签名结果无效。")
             }
@@ -1513,42 +1539,8 @@ class AndroidSignerPool(
         }
 
         private inner class PageClient : WebViewClient() {
-            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                if (!compatibilityShell) return null
-                val url = request.url
-                val accept = request.requestHeaders?.entries
-                    ?.firstOrNull { it.key.equals("Accept", ignoreCase = true) }?.value
-                return when (
-                    WaaShellBridge.classifyCompatibilityShellRequest(
-                        scheme = url.scheme,
-                        host = url.host,
-                        port = url.port,
-                        userInfo = url.userInfo,
-                        path = url.path,
-                        method = request.method,
-                        isForMainFrame = request.isForMainFrame,
-                        acceptHeader = accept,
-                    )
-                ) {
-                    WaaShellBridge.CompatibilityShellDecision.PASS_LOCAL -> null
-                    WaaShellBridge.CompatibilityShellDecision.SYNTHETIC_SANDBOX_HTML -> WebResourceResponse(
-                        "text/html",
-                        "utf-8",
-                        200,
-                        "OK",
-                        mapOf("Cache-Control" to "no-store"),
-                        ByteArrayInputStream(WaaShellBridge.SANDBOX_FRAME_HTML.toByteArray(Charsets.UTF_8)),
-                    )
-                    WaaShellBridge.CompatibilityShellDecision.BLOCK_EMPTY -> WebResourceResponse(
-                        "text/plain",
-                        "utf-8",
-                        204,
-                        "No Content",
-                        mapOf("Cache-Control" to "no-store"),
-                        ByteArrayInputStream(ByteArray(0)),
-                    )
-                }
-            }
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
+                if (compatibilityShell) interceptCompatibilityShellRequest(request) else null
 
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 if (!request.isForMainFrame || allowsNavigation(request.url)) return false
@@ -1676,6 +1668,66 @@ class AndroidSignerPool(
     }
 
     private fun studio(uri: Uri): Boolean = uri.scheme == "https" && uri.host == "aistudio.google.com" && uri.port in setOf(-1, 443) && uri.userInfo == null
+
+    private fun interceptCompatibilityShellRequest(request: WebResourceRequest): WebResourceResponse? {
+        val url = request.url
+        val accept = request.requestHeaders?.entries
+            ?.firstOrNull { it.key.equals("Accept", ignoreCase = true) }?.value
+        return when (
+            WaaShellBridge.classifyCompatibilityShellRequest(
+                scheme = url.scheme,
+                host = url.host,
+                port = url.port,
+                userInfo = url.userInfo,
+                path = url.path,
+                method = request.method,
+                isForMainFrame = request.isForMainFrame,
+                acceptHeader = accept,
+            )
+        ) {
+            WaaShellBridge.CompatibilityShellDecision.PASS_LOCAL -> null
+            WaaShellBridge.CompatibilityShellDecision.SYNTHETIC_SANDBOX_HTML -> WebResourceResponse(
+                "text/html",
+                "utf-8",
+                200,
+                "OK",
+                WaaShellBridge.SANDBOX_FRAME_HEADERS,
+                ByteArrayInputStream(WaaShellBridge.SANDBOX_FRAME_HTML.toByteArray(Charsets.UTF_8)),
+            )
+            WaaShellBridge.CompatibilityShellDecision.BLOCK_EMPTY -> WebResourceResponse(
+                "text/plain",
+                "utf-8",
+                204,
+                "No Content",
+                mapOf("Cache-Control" to "no-store"),
+                ByteArrayInputStream(ByteArray(0)),
+            )
+        }
+    }
+
+    private fun alignWebViewClientIdentity(settings: WebSettings, browserAgent: String) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) return
+        runCatching {
+            val current = WebSettingsCompat.getUserAgentMetadata(settings)
+            val existingBrands = current.brandVersionList.map {
+                BrowserUserAgent.ClientHintBrand(it.brand, it.majorVersion, it.fullVersion)
+            }
+            val alignedBrands = BrowserUserAgent.alignClientHintBrands(existingBrands, browserAgent)
+            if (alignedBrands.isNotEmpty() && alignedBrands != existingBrands) {
+                val brandList = alignedBrands.map {
+                    UserAgentMetadata.BrandVersion.Builder()
+                        .setBrand(it.brand)
+                        .setMajorVersion(it.majorVersion)
+                        .setFullVersion(it.fullVersion)
+                        .build()
+                }
+                val updated = UserAgentMetadata.Builder(current)
+                    .setBrandVersionList(brandList)
+                    .build()
+                WebSettingsCompat.setUserAgentMetadata(settings, updated)
+            }
+        }
+    }
 
     companion object {
         private const val WAA_BRIDGE_MAX_ACTIVE_WEBVIEWS = 6

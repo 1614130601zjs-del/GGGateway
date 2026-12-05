@@ -790,6 +790,81 @@ class LocalGatewayTest {
         }
     }
 
+    @Test fun compatibleRoutesRewritesCommonClientPathsAndSwitchesLive() = runBlocking {
+        assertTrue(GatewayConfig().compatibleRoutes)
+        val geminiBody = """{"contents":[{"parts":[{"text":"hi"}]}]}"""
+        fixture(listOf(Account(label = "fixture", signedIn = true))) { service ->
+            // OpenAI & Gemini model lists with missing/duplicated prefixes and extra slashes.
+            for (path in listOf("/models", "/v1/v1/models", "/v1/models/models", "/v1beta/v1/models", "/v1beta/models/v1/models", "/api/v1/models/", "//v1//models//")) {
+                val resp = service.request(path)
+                assertEquals(200, resp.statusCode(), "Expected 200 for OpenAI list $path")
+                assertContains(resp.body(), "\"object\":\"list\"", message = "Expected OpenAI list payload for $path")
+            }
+            for (path in listOf("/v1beta/v1beta/models", "/v1beta/models/models", "/v1/v1beta/models", "/v1/v1beta/models/models", "/api/v1beta/models/", "//v1beta//models/")) {
+                val resp = service.request(path)
+                assertEquals(200, resp.statusCode(), "Expected 200 for Gemini list $path")
+                assertContains(resp.body(), "models/pg-gemini-4-neon", message = "Expected Gemini list payload for $path")
+            }
+
+            // OpenAI & Gemini chat endpoints with non-standard prefixes and extra slashes.
+            for (path in listOf("/chat/completions", "/v1/v1/chat/completions", "/v1/chat/completions/chat/completions", "//v1//chat/completions/")) {
+                val resp = service.request(path, chat)
+                assertEquals(200, resp.statusCode(), "Expected 200 for OpenAI chat $path")
+                assertContains(resp.body(), "fixture output")
+            }
+            for (path in listOf(
+                "/v1/v1beta/models/pg-gemini-4-neon:generateContent",
+                "/v1beta/v1beta/models/pg-gemini-4-neon:streamGenerateContent?alt=sse",
+                "/v1/v1/models/pg-gemini-4-neon:generateContent",
+                "/models/pg-gemini-4-neon:generateContent",
+                "//v1beta//models/pg-gemini-4-neon:generateContent/",
+            )) {
+                val resp = service.request(path, geminiBody)
+                assertEquals(200, resp.statusCode(), "Expected 200 for Gemini chat $path")
+                assertContains(resp.body(), "fixture output")
+            }
+
+            // Rewritten Gemini paths still format auth errors using Gemini error schema.
+            val badKey = service.request("/v1/v1beta/models/pg-gemini-4-neon:generateContent", geminiBody, key = null)
+            assertEquals(401, badKey.statusCode())
+            assertContains(badKey.body(), "\"UNAUTHENTICATED\"")
+
+            // Original client path is preserved in invocation records.
+            withTimeout(5000) { service.invocations.revision.first { it >= 9L } }
+            val recordedPaths = service.invocations.query(0).map { it.path }.toSet()
+            assertTrue("/v1/v1/chat/completions" in recordedPaths)
+            assertTrue("/v1/v1beta/models/pg-gemini-4-neon:generateContent" in recordedPaths)
+
+            // Unrecognized or malformed routes remain 404 even when compatibleRoutes is enabled.
+            for (path in listOf(
+                "/mymodels", "/mychat/completions", "/v1/chat/completions/extra",
+                "/v1beta/models/:generateContent", "/v1beta/models/a:b:generateContent",
+                "/v1beta/models/a/b:generateContent", "/foo/pg-gemini-4-neon:generateContent",
+            )) {
+                assertEquals(404, service.request(path, geminiBody).statusCode(), "Expected 404 for $path")
+            }
+            assertEquals(404, service.request("/v1/v1/models", chat).statusCode())
+            assertEquals(404, service.request("/v1/v1/chat/completions").statusCode())
+
+            // Turning off compatibleRoutes takes effect live without restarting the gateway.
+            service.state.update { it.copy(config = it.config.copy(compatibleRoutes = false)) }
+            for (path in listOf("/models", "/v1/v1/models", "/v1/v1beta/models", "//v1/models")) {
+                assertEquals(404, service.request(path).statusCode(), "Expected strict 404 for GET $path")
+            }
+            for (path in listOf(
+                "/chat/completions", "/v1/v1/chat/completions", "//v1/chat/completions",
+                "/v1/v1beta/models/pg-gemini-4-neon:generateContent", "/models/pg-gemini-4-neon:generateContent",
+            )) {
+                assertEquals(404, service.request(path, chat).statusCode(), "Expected strict 404 for POST $path")
+            }
+            assertEquals(200, service.request("/v1/models").statusCode())
+            assertEquals(200, service.request("/v1beta/models").statusCode())
+            assertEquals(200, service.request("/v1/chat/completions", chat).statusCode())
+            assertEquals(200, service.request("/v1beta/models/pg-gemini-4-neon:generateContent", geminiBody).statusCode())
+            assertEquals(200, service.request("/v1/models/pg-gemini-4-neon:streamGenerateContent", geminiBody).statusCode())
+        }
+    }
+
     private class Fixture(val key: String, val upstreamRequests: AtomicInteger, val invocations: InvocationStore,
         val captures: RawTrafficStore, val gateway: LocalGateway, val state: GatewayState) {
         val port: Int get() = state.snapshot.config.port

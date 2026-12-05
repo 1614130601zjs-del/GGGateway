@@ -238,6 +238,9 @@ object BrowserUserAgent {
     private val openSemi = Regex("""\(\s*;\s*""")
     private val closeSemi = Regex("""\s*;\s*\)""")
     private val chromeToken = Regex("""(?i)\bChrome/\d""")
+    private val chromeVersionPattern = Regex("""(?i)\bChrome/((\d+)(?:\.\d+)*)""")
+
+    data class ClientHintBrand(val brand: String, val majorVersion: String, val fullVersion: String)
 
     fun fromWebView(raw: String): String {
         val ascii = raw.filter { it in ' '..'~' }.trim()
@@ -253,6 +256,28 @@ object BrowserUserAgent {
             .replace(multiSpace, " ")
             .trim()
         return if (chromeToken.containsMatchIn(cleaned)) cleaned else FALLBACK
+    }
+
+    fun alignClientHintBrands(existing: List<ClientHintBrand>, userAgent: String): List<ClientHintBrand> {
+        if (existing.isEmpty()) {
+            val match = chromeVersionPattern.find(userAgent) ?: return emptyList()
+            val full = match.groupValues[1]
+            val major = match.groupValues[2]
+            return listOf(
+                ClientHintBrand("Not;A=Brand", "99", "99.0.0.0"),
+                ClientHintBrand("Chromium", major, full),
+                ClientHintBrand("Google Chrome", major, full),
+            )
+        }
+        val seen = LinkedHashSet<String>()
+        return buildList {
+            for (entry in existing) {
+                val alignedBrand = if ("webview" in entry.brand.lowercase(Locale.ROOT)) "Google Chrome" else entry.brand
+                if (seen.add(alignedBrand.lowercase(Locale.ROOT))) {
+                    add(entry.copy(brand = alignedBrand))
+                }
+            }
+        }
     }
 }
 

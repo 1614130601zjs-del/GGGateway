@@ -2,7 +2,15 @@ package com.gggateway.gateway
 
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
+import okhttp3.internal.http2.StreamResetException
+import java.io.EOFException
+import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.Locale
+import javax.net.ssl.SSLException
 
 open class GatewayFailure(val status: Int, message: String, val rpcStatus: String? = null, val retryAfter: Long? = null) : Exception(message)
 
@@ -135,7 +143,9 @@ internal class UpstreamFailure(status: Int, body: String) : GatewayFailure(statu
         private fun parse(raw: String): Pair<JsonElement?, JsonElement?> {
             val body = raw.trim().removePrefix(")]}'").trimStart().let { if (it.startsWith("[,")) "[null," + it.drop(2) else it }
             val json = runCatching { parseJson(body) }.getOrNull()
-            return json["error"] to json.items.firstOrNull { it[0].integer != null && it[1].text != null }
+            val rpc = json?.takeIf { it[0].integer != null && it[1].text != null }
+                ?: json.items.firstOrNull { it[0].integer != null && it[1].text != null }
+            return json["error"] to rpc
         }
 
         private fun message(raw: String, status: Int): String {
@@ -156,6 +166,63 @@ internal class UpstreamFailure(status: Int, body: String) : GatewayFailure(statu
             }
         }
     }
+}
+
+internal fun classifyUpstreamTransportFailure(error: Throwable, hadOutput: Boolean = false): GatewayFailure {
+    val chain = generateSequence(error) { it.cause }.take(8).toList()
+    val detail = (error.message?.takeIf(String::isNotBlank)
+        ?: chain.firstNotNullOfOrNull { it.message?.takeIf(String::isNotBlank) }
+        ?: error.javaClass.simpleName).trim()
+    val lower = detail.lowercase(Locale.ROOT)
+    val fakeIpRegex = Regex("""\b198\.1[89]\.\d{1,3}\.\d{1,3}\b""")
+
+    if (chain.any { it is SocketTimeoutException } ||
+        (chain.any { it is InterruptedIOException } && ("timeout" in lower || "timed out" in lower))
+    ) {
+        return GatewayFailure(504, "上游连接或等待响应超时（$detail）")
+    }
+
+    val streamReset = chain.filterIsInstance<StreamResetException>().firstOrNull()
+    if (streamReset != null) {
+        val raw = streamReset.message?.takeIf(String::isNotBlank) ?: "stream was reset: ${streamReset.errorCode}"
+        val message = when {
+            hadOutput -> "Google 上游在生成中途重置了响应流（$raw）"
+            streamReset.errorCode.name == "CANCEL" -> "Google 上游主动取消了本次请求（$raw）"
+            else -> "Google 上游重置了 HTTP/2 连接流（$raw）"
+        }
+        return GatewayFailure(502, message)
+    }
+
+    if (fakeIpRegex.containsMatchIn(detail) && (chain.any { it is ConnectException || it is SocketException } || "failed to connect" in lower)) {
+        return GatewayFailure(502, "无法连接代理 Fake-IP（$detail），请检查代理是否运行、关闭虚拟 DNS 或将本应用加入代理分流。")
+    }
+
+    if (chain.any { it is UnknownHostException }) {
+        return GatewayFailure(502, "无法解析上游域名，请检查网络连接或代理配置（$detail）")
+    }
+
+    if ("software caused connection abort" in lower || "network is unreachable" in lower || "no route to host" in lower) {
+        return GatewayFailure(502, "本机网络中断，常见于后台省电限制、切网或代理重启（$detail）")
+    }
+
+    if (chain.any { it is SSLException }) {
+        return GatewayFailure(502, "上游 TLS 安全连接失败，请检查代理节点或系统时间（$detail）")
+    }
+
+    if (chain.any { it is EOFException } || "unexpected end of stream" in lower || "connection reset" in lower || "broken pipe" in lower) {
+        val message = if (hadOutput) {
+            "上游或代理在生成中途意外断开连接（$detail）"
+        } else {
+            "上游或代理连接意外中断（$detail）"
+        }
+        return GatewayFailure(502, message)
+    }
+
+    if (chain.any { it is ConnectException }) {
+        return GatewayFailure(502, "无法连接到上游服务器，请检查代理节点是否可用（$detail）")
+    }
+
+    return GatewayFailure(502, "上游连接失败：$detail")
 }
 
 internal fun clientError(protocol: ApiProtocol, failure: GatewayFailure): JsonElement {

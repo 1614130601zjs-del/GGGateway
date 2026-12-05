@@ -61,9 +61,21 @@ struct HTTPWireParser: Sendable {
         let parts = lines[0].split(separator: " ", omittingEmptySubsequences: false)
         guard parts.count == 3, Self.isToken(parts[0]),
               parts[2] == "HTTP/1.1" || parts[2] == "HTTP/1.0",
-              parts[1].utf8.allSatisfy({ (33...126).contains($0) }),
-              (parts[1].hasPrefix("/") && !parts[1].hasPrefix("//")) || (parts[0] == "OPTIONS" && parts[1] == "*"),
-              let target = URLComponents(string: String(parts[1])), target.fragment == nil else {
+              parts[1].utf8.allSatisfy({ (33...126).contains($0) }) else {
+            throw HTTPRequestError(status: 400, message: "Malformed HTTP request line")
+        }
+        let path: String
+        var query: [String: String] = [:]
+        if parts[0] == "OPTIONS" && parts[1] == "*" {
+            path = "*"
+        } else if parts[1].hasPrefix("/"),
+                  let target = URLComponents(string: "http://placeholder\(parts[1])"),
+                  target.scheme == "http", target.host == "placeholder",
+                  target.port == nil, target.user == nil, target.password == nil,
+                  target.fragment == nil, target.path.hasPrefix("/") {
+            path = target.path
+            for item in target.queryItems ?? [] { query[item.name] = item.value ?? "" }
+        } else {
             throw HTTPRequestError(status: 400, message: "Malformed HTTP request line")
         }
 
@@ -101,10 +113,8 @@ struct HTTPWireParser: Sendable {
             throw HTTPRequestError(status: 417, message: "Unsupported Expect header")
         }
 
-        var query: [String: String] = [:]
-        for item in target.queryItems ?? [] { query[item.name] = item.value ?? "" }
         return HTTPRequestHead(
-            method: String(parts[0]).uppercased(), path: target.path, query: query,
+            method: String(parts[0]).uppercased(), path: path, query: query,
             headers: headers, version: String(parts[2]), framing: framing,
             expectsContinue: headers["expect"] != nil
         )
@@ -232,6 +242,94 @@ struct HTTPWireParser: Sendable {
 
     private static func isHexDigit(_ byte: UInt8) -> Bool {
         (48...57).contains(byte) || (65...70).contains(byte) || (97...102).contains(byte)
+    }
+}
+
+enum GatewayRoutePath {
+    static func canonical(_ rawPath: String, compatible: Bool) -> String {
+        guard compatible, rawPath.hasPrefix("/") else { return rawPath }
+        let collapsed = collapseSlashes(rawPath)
+        if collapsed.hasSuffix("/models") {
+            return isGeminiModelListPath(collapsed) ? "/v1beta/models" : "/v1/models"
+        }
+        if collapsed.hasSuffix("/chat/completions") { return "/v1/chat/completions" }
+        if let rewritten = rewriteGeminiAction(collapsed) { return rewritten }
+        return collapsed
+    }
+
+    private static func isGeminiModelListPath(_ collapsed: String) -> Bool {
+        let segments = collapsed.split(separator: "/")
+        guard segments.count >= 2 else { return false }
+        for segment in segments.dropLast().reversed() {
+            if segment == "v1beta" { return true }
+            if segment == "v1" { return false }
+        }
+        return false
+    }
+
+    static func parseGeminiAction(_ path: String) -> (model: String, isStream: Bool)? {
+        let prefixes = ["/v1beta/models/", "/v1/models/"]
+        for prefix in prefixes where path.hasPrefix(prefix) {
+            let rest = path.dropFirst(prefix.count)
+            if rest.hasSuffix(":streamGenerateContent") {
+                let model = rest.dropLast(":streamGenerateContent".count)
+                return isValidModelSegment(model) ? (String(model), true) : nil
+            }
+            if rest.hasSuffix(":generateContent") {
+                let model = rest.dropLast(":generateContent".count)
+                return isValidModelSegment(model) ? (String(model), false) : nil
+            }
+        }
+        return nil
+    }
+
+    private static func isValidModelSegment(_ segment: Substring) -> Bool {
+        !segment.isEmpty && !segment.contains("/") && !segment.contains(":")
+    }
+
+    private static func collapseSlashes(_ path: String) -> String {
+        var out = ""
+        out.reserveCapacity(path.count)
+        var previousSlash = false
+        for ch in path {
+            if ch == "/" {
+                if !previousSlash { out.append("/") }
+                previousSlash = true
+            } else {
+                out.append(ch)
+                previousSlash = false
+            }
+        }
+        if out.count > 1 && out.hasSuffix("/") {
+            out.removeLast()
+        }
+        return out
+    }
+
+    private static func rewriteGeminiAction(_ collapsed: String) -> String? {
+        let action: String
+        if collapsed.hasSuffix(":streamGenerateContent") {
+            action = "streamGenerateContent"
+        } else if collapsed.hasSuffix(":generateContent") {
+            action = "generateContent"
+        } else {
+            return nil
+        }
+        guard let lastSlash = collapsed.lastIndex(of: "/") else { return nil }
+        let tail = collapsed[collapsed.index(after: lastSlash)...]
+        let model = tail.dropLast(action.count + 1)
+        guard isValidModelSegment(model) else { return nil }
+        let prefix = collapsed[..<lastSlash]
+        if prefix.hasSuffix("/v1beta/models") {
+            return "/v1beta/models/\(model):\(action)"
+        }
+        if prefix.hasSuffix("/v1/models") {
+            return "/v1/models/\(model):\(action)"
+        }
+        if prefix.hasSuffix("/models") {
+            return "/v1beta/models/\(model):\(action)"
+        }
+        return nil
     }
 }
 

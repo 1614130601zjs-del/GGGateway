@@ -44,17 +44,27 @@ internal object RequestConversion {
             if (thinking["thinkingBudget"] == null) thinking["thinkingBudget"] = requireNotNull(value(it))
         }
         val budget = thinking["thinkingBudget"].integer
-        val level = spec.thinking ?: requestedLevel
-        if (requestedLevel == "NONE" || budget == 0) {
+        val suffixLevel = spec.thinking
+        val explicitlyDisabled = requestedLevel == "NONE" || budget == 0
+        if (suffixLevel != null) {
+            if (spec.model.supportsThinkingLevelControl) {
+                val resolved = spec.model.clampThinkingLevel(suffixLevel) ?: suffixLevel
+                thinking["thinkingLevel"] = requireNotNull(value(resolved))
+                thinking.remove("thinkingBudget")
+            } else {
+                legacyThinkingBudget(suffixLevel)?.let { thinking["thinkingBudget"] = requireNotNull(value(it)) }
+            }
+        } else if (explicitlyDisabled) {
             thinking["includeThoughts"] = requireNotNull(value(false))
             thinking["thinkingBudget"] = requireNotNull(value(0))
         } else if (spec.model.supportsThinkingLevelControl) {
-            if (level != null && spec.model.supportsThinkingVariant(level)) {
-                thinking["thinkingLevel"] = requireNotNull(value(level))
+            val resolved = requestedLevel?.let(spec.model::clampThinkingLevel)
+            if (resolved != null) {
+                thinking["thinkingLevel"] = requireNotNull(value(resolved))
                 thinking.remove("thinkingBudget")
             }
-        } else if (level != null && (spec.thinking != null || budget == null)) {
-            legacyThinkingBudget(level)?.let { thinking["thinkingBudget"] = requireNotNull(value(it)) }
+        } else if (requestedLevel != null && budget == null) {
+            legacyThinkingBudget(requestedLevel)?.let { thinking["thinkingBudget"] = requireNotNull(value(it)) }
         }
         config["thinkingConfig"] = JsonObject(thinking)
         return JsonObject(converted.fields + mapOf("contents" to JsonArray(inject(contents, spec.model.name, signatures)),
@@ -170,21 +180,16 @@ internal object RequestConversion {
         val budget = candidates.firstNotNullOfOrNull { it["thinking_budget"].integer ?: it["thinkingBudget"].integer }
         val include = candidates.firstNotNullOfOrNull { it["include_thoughts"].boolean ?: it["includeThoughts"].boolean }
         val effort = candidates.firstNotNullOfOrNull { it["reasoning_effort"].text ?: it["reasoning"]["effort"].text }
+        if (spec.thinking != null) {
+            return objectOf("includeThoughts" to value(include ?: true))
+        }
         val supportsLevels = spec.model.supportsThinkingLevelControl
 
         fun control(raw: String): JsonObject {
             val normalized = raw.trim().uppercase()
             if (normalized == "NONE") return objectOf("includeThoughts" to value(false), "thinkingBudget" to value(0))
             if (supportsLevels) {
-                val resolvedLevel = when (normalized) {
-                    "MAX" -> if (spec.model.supportsThinkingVariant("HIGH")) "HIGH" else spec.model.effectiveThinkingLevels.last()
-                    "XHIGH" -> when {
-                        spec.model.supportsThinkingVariant("XHIGH") -> "XHIGH"
-                        spec.model.supportsThinkingVariant("HIGH") -> "HIGH"
-                        else -> spec.model.effectiveThinkingLevels.last()
-                    }
-                    else -> normalized
-                }
+                val resolvedLevel = spec.model.clampThinkingLevel(normalized)
                 return objectOf("includeThoughts" to value(include ?: true), "thinkingLevel" to value(resolvedLevel))
             }
             return objectOf("includeThoughts" to value(include ?: true), "thinkingBudget" to value(legacyThinkingBudget(normalized)))

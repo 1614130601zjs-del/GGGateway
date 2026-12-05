@@ -35,6 +35,23 @@ data class CatalogModel(
     fun supportsThinkingVariant(level: String): Boolean =
         level.trim().uppercase() in effectiveThinkingLevels
 
+    fun clampThinkingLevel(level: String): String? {
+        val supported = effectiveThinkingLevels
+        if (supported.isEmpty()) return null
+        val normalized = level.trim().uppercase()
+        if (normalized in supported) return normalized
+        val rank = thinkingLevelRank(normalized) ?: return null
+        val ranked = supported.mapNotNull { candidate -> thinkingLevelRank(candidate)?.let { candidate to it } }
+        if (ranked.isEmpty()) return null
+        val lowest = ranked.first()
+        val highest = ranked.last()
+        return when {
+            rank < lowest.second -> lowest.first
+            rank > highest.second -> highest.first
+            else -> ranked.minBy { (_, candidateRank) -> kotlin.math.abs(candidateRank - rank) }.first
+        }
+    }
+
     fun availableTo(tier: AccountTier) = when (minimumTier) {
         null -> true
         AccountTier.UNKNOWN -> false
@@ -43,6 +60,16 @@ data class CatalogModel(
 
     companion object {
         val canonicalThinkingLevels = listOf("MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH")
+
+        internal fun thinkingLevelRank(level: String): Int? = when (level.trim().uppercase()) {
+            "MINIMAL" -> 0
+            "LOW" -> 1
+            "MEDIUM" -> 2
+            "HIGH" -> 3
+            "XHIGH" -> 4
+            "MAX" -> 5
+            else -> null
+        }
     }
 }
 
@@ -131,11 +158,11 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
             val lower = model.trim().lowercase()
             return when {
                 lower == "gemini-4-hydrogen" || lower == "gemini-4-neon" ->
-                    listOf("MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH")
-                lower == "gemini-4-carbon" ->
-                    listOf("LOW", "MEDIUM", "HIGH")
-                lower.startsWith("gemini-3") || lower.startsWith("gemini-4") ->
+                    listOf("LOW", "MEDIUM", "HIGH", "XHIGH")
+                lower in setOf("gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash") ->
                     listOf("MINIMAL", "LOW", "MEDIUM", "HIGH")
+                lower.startsWith("gemini-3") || lower.startsWith("gemini-4") ->
+                    listOf("LOW", "MEDIUM", "HIGH")
                 else -> emptyList()
             }
         }

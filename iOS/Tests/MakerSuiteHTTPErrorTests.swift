@@ -191,12 +191,37 @@ final class MakerSuiteHTTPErrorTests: XCTestCase {
 
     func testRegionErrorsAreDistinctFromGenericPermissionErrors() {
         let forbidden = MakerSuiteHTTPError(statusCode: 403, rawBody: rpcError(7, "Region not supported."))
+        let topLevel = MakerSuiteHTTPError(statusCode: 403, rawBody: #"[7,"Region not supported."]"#)
+        let xssiTopLevel = MakerSuiteHTTPError(statusCode: 400, rawBody: ")]}'\n[9,\"User location is not supported for the API use.\"]")
         let badRequest = MakerSuiteHTTPError(statusCode: 400, rawBody: rpcError(9, "User location is not supported for the API use."))
         let generic = MakerSuiteHTTPError(statusCode: 403, rawBody: rpcError(7, "The caller does not have permission"))
 
         XCTAssertEqual(forbidden.kind, .unsupportedRegion)
+        XCTAssertEqual(topLevel.kind, .unsupportedRegion)
+        XCTAssertEqual(topLevel.message, "Region not supported.")
+        XCTAssertEqual(xssiTopLevel.kind, .unsupportedRegion)
         XCTAssertEqual(badRequest.kind, .unsupportedRegion)
         XCTAssertEqual(generic.kind, .authentication)
+    }
+
+    func testTransportErrorsClassifyTimeoutDNSAbortAndMidStreamLoss() {
+        let timeout = MakerSuiteClient.UpstreamError.classifyTransportError(URLError(.timedOut))
+        XCTAssertEqual(timeout?.statusCode, 504)
+        XCTAssertTrue(timeout?.errorDescription?.contains("超时") == true)
+
+        let dns = MakerSuiteClient.UpstreamError.classifyTransportError(URLError(.cannotFindHost))
+        XCTAssertEqual(dns?.statusCode, 502)
+        XCTAssertTrue(dns?.errorDescription?.contains("无法解析上游域名") == true)
+
+        let midLoss = MakerSuiteClient.UpstreamError.classifyTransportError(URLError(.networkConnectionLost), hadOutput: true)
+        XCTAssertEqual(midLoss?.statusCode, 502)
+        XCTAssertTrue(midLoss?.errorDescription?.contains("生成中途断开连接") == true)
+
+        let posixAbort = MakerSuiteClient.UpstreamError.classifyTransportError(
+            NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNABORTED), userInfo: [NSLocalizedDescriptionKey: "Software caused connection abort"])
+        )
+        XCTAssertEqual(posixAbort?.statusCode, 502)
+        XCTAssertTrue(posixAbort?.errorDescription?.contains("本机网络中断") == true)
     }
 
     func testHighDemandAndStructuredRateLimitCanRetry() {

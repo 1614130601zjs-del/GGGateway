@@ -102,17 +102,111 @@ class ProtocolTest {
         }
     }
 
-    @Test fun explicitDisabledThinkingIsKeptWithThinkingSuffix() {
-        val spec = assertNotNull(Catalog.merge(emptyList()).resolve("pg-gemini-4-neon-high"))
+    @Test fun thinkingSuffixOverridesExplicitDisabledThinkingWhileBaseModelKeepsDisabled() {
+        val suffixed = assertNotNull(Catalog.merge(emptyList()).resolve("pg-gemini-4-neon-high"))
         for ((protocol, raw) in mapOf(
             ApiProtocol.OPENAI to """{"messages":[{"role":"user","content":"test"}],"reasoning_effort":"none"}""",
             ApiProtocol.GEMINI to """{"contents":[{"parts":[{"text":"test"}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":0}}}""",
         )) {
-            val gemini = RequestConversion.gemini(protocol, parseJson(raw) as JsonObject, spec, ThoughtSignatures())
-            val thinking = WireEncoder.encode(gemini, spec.model.name).at(3).at(16)
-            assertEquals(0, thinking.at(1).integer)
-            assertNull(thinking.at(3).present)
+            val gemini = RequestConversion.gemini(protocol, parseJson(raw) as JsonObject, suffixed, ThoughtSignatures())
+            val thinkingConfig = gemini["generationConfig"]["thinkingConfig"]
+            assertEquals(true, thinkingConfig["includeThoughts"].boolean)
+            assertEquals("HIGH", thinkingConfig["thinkingLevel"].text)
+            assertNull(thinkingConfig["thinkingBudget"].present)
+            val wire = WireEncoder.encode(gemini, suffixed.model.name).at(3).at(16)
+            assertEquals(1, wire.at(0).integer)
+            assertNull(wire.at(1).present)
+            assertEquals(3, wire.at(3).integer)
         }
+
+        val nativeNoneWithSuffix = RequestConversion.gemini(
+            ApiProtocol.GEMINI,
+            parseJson("""{"contents":[{"parts":[{"text":"test"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"NONE"}}}""") as JsonObject,
+            suffixed,
+            ThoughtSignatures(),
+        )
+        assertEquals(true, nativeNoneWithSuffix["generationConfig"]["thinkingConfig"]["includeThoughts"].boolean)
+        assertEquals("HIGH", nativeNoneWithSuffix["generationConfig"]["thinkingConfig"]["thinkingLevel"].text)
+
+        val explicitHideOpenAI = RequestConversion.gemini(
+            ApiProtocol.OPENAI,
+            parseJson("""{"messages":[{"role":"user","content":"test"}],"reasoning_effort":"none","include_thoughts":false}""") as JsonObject,
+            suffixed,
+            ThoughtSignatures(),
+        )
+        assertEquals(false, explicitHideOpenAI["generationConfig"]["thinkingConfig"]["includeThoughts"].boolean)
+        assertEquals("HIGH", explicitHideOpenAI["generationConfig"]["thinkingConfig"]["thinkingLevel"].text)
+
+        val explicitHideGemini = RequestConversion.gemini(
+            ApiProtocol.GEMINI,
+            parseJson("""{"contents":[{"parts":[{"text":"test"}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":0,"includeThoughts":false}}}""") as JsonObject,
+            suffixed,
+            ThoughtSignatures(),
+        )
+        assertEquals(false, explicitHideGemini["generationConfig"]["thinkingConfig"]["includeThoughts"].boolean)
+        assertEquals("HIGH", explicitHideGemini["generationConfig"]["thinkingConfig"]["thinkingLevel"].text)
+
+        val base = assertNotNull(Catalog.merge(emptyList()).resolve("pg-gemini-4-neon"))
+        for ((protocol, raw) in mapOf(
+            ApiProtocol.OPENAI to """{"messages":[{"role":"user","content":"test"}],"reasoning_effort":"none"}""",
+            ApiProtocol.GEMINI to """{"contents":[{"parts":[{"text":"test"}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":0}}}""",
+        )) {
+            val gemini = RequestConversion.gemini(protocol, parseJson(raw) as JsonObject, base, ThoughtSignatures())
+            val wire = WireEncoder.encode(gemini, base.model.name).at(3).at(16)
+            assertEquals(0, wire.at(0).integer)
+            assertEquals(0, wire.at(1).integer)
+            assertNull(wire.at(3).present)
+        }
+    }
+
+    @Test fun upstreamTransportFailuresClassifyClearly() {
+        val cancelBeforeFirst = classifyUpstreamTransportFailure(
+            okhttp3.internal.http2.StreamResetException(okhttp3.internal.http2.ErrorCode.CANCEL),
+            hadOutput = false,
+        )
+        assertEquals(502, cancelBeforeFirst.status)
+        assertContains(cancelBeforeFirst.message.orEmpty(), "Google 上游主动取消了本次请求")
+        assertContains(cancelBeforeFirst.message.orEmpty(), "stream was reset: CANCEL")
+
+        val cancelMidStream = classifyUpstreamTransportFailure(
+            okhttp3.internal.http2.StreamResetException(okhttp3.internal.http2.ErrorCode.CANCEL),
+            hadOutput = true,
+        )
+        assertEquals(502, cancelMidStream.status)
+        assertContains(cancelMidStream.message.orEmpty(), "生成中途重置了响应流")
+
+        val fakeIp = classifyUpstreamTransportFailure(
+            java.net.ConnectException("Failed to connect to alkalimakersuite-pa.clients6.google.com/198.18.0.22:443"),
+        )
+        assertEquals(502, fakeIp.status)
+        assertContains(fakeIp.message.orEmpty(), "Fake-IP")
+        assertContains(fakeIp.message.orEmpty(), "198.18.0.22")
+
+        val timeout = classifyUpstreamTransportFailure(java.net.SocketTimeoutException("timeout"))
+        assertEquals(504, timeout.status)
+        assertContains(timeout.message.orEmpty(), "超时")
+
+        val wrappedCallTimeout = classifyUpstreamTransportFailure(
+            java.io.InterruptedIOException("timeout").apply {
+                initCause(okhttp3.internal.http2.StreamResetException(okhttp3.internal.http2.ErrorCode.CANCEL))
+            },
+        )
+        assertEquals(504, wrappedCallTimeout.status)
+        assertContains(wrappedCallTimeout.message.orEmpty(), "超时")
+
+        val dns = classifyUpstreamTransportFailure(
+            java.net.UnknownHostException("Unable to resolve host \"alkalimakersuite-pa.clients6.google.com\""),
+        )
+        assertEquals(502, dns.status)
+        assertContains(dns.message.orEmpty(), "无法解析上游域名")
+
+        val abort = classifyUpstreamTransportFailure(java.net.SocketException("Software caused connection abort"))
+        assertEquals(502, abort.status)
+        assertContains(abort.message.orEmpty(), "本机网络中断")
+
+        val eofMid = classifyUpstreamTransportFailure(java.io.EOFException("unexpected end of stream"), hadOutput = true)
+        assertEquals(502, eofMid.status)
+        assertContains(eofMid.message.orEmpty(), "生成中途意外断开连接")
     }
 
     @Test fun mediaResolutionAndSchemaOrderingAreEncodedOnTheWire() {
@@ -191,7 +285,15 @@ class ProtocolTest {
         }
         assertEquals("XHIGH", config("gemini-4-neon", "xhigh")["thinkingLevel"].text)
         assertEquals("HIGH", config("gemini-4-carbon", "xhigh")["thinkingLevel"].text)
-        assertEquals("HIGH", config("gemini-4-neon", "max")["thinkingLevel"].text)
+        assertEquals("XHIGH", config("gemini-4-neon", "max")["thinkingLevel"].text)
+        assertEquals("HIGH", config("gemini-4-argon", "max")["thinkingLevel"].text)
+        assertEquals("LOW", config("gemini-4-argon", "minimal")["thinkingLevel"].text)
+        assertEquals("LOW", config("gemini-4-hydrogen", "minimal")["thinkingLevel"].text)
+        assertEquals("XHIGH", config("gemini-4-hydrogen", "max")["thinkingLevel"].text)
+        assertEquals("MINIMAL", config("gemini-3-flash-preview", "minimal")["thinkingLevel"].text)
+        assertEquals("HIGH", config("gemini-3-flash-preview", "xhigh")["thinkingLevel"].text)
+        assertEquals("LOW", config("gemini-3.8-flash", "minimal")["thinkingLevel"].text)
+        assertNull(config("gemini-4-argon", "turbo")["thinkingLevel"].text)
         assertEquals(32_000, config("gemini-2.5-flash", "xhigh")["thinkingBudget"].integer)
         val disabled = config("gemini-4-neon", " none ")
         assertEquals(false, disabled["includeThoughts"].boolean)
@@ -200,7 +302,28 @@ class ProtocolTest {
         val explicit = parseJson("""{"messages":[{"role":"user","content":"test"}],"thinking_level":"MAX"}""") as JsonObject
         val spec = ModelSpec("gemini-4-neon", CatalogModel("gemini-4-neon"))
         val converted = RequestConversion.gemini(ApiProtocol.OPENAI, explicit, spec, ThoughtSignatures())
-        assertEquals("HIGH", converted["generationConfig"]["thinkingConfig"]["thinkingLevel"].text)
+        assertEquals("XHIGH", converted["generationConfig"]["thinkingConfig"]["thinkingLevel"].text)
+
+        val nativeArgonMinimal = RequestConversion.gemini(
+            ApiProtocol.GEMINI,
+            parseJson("""{"contents":[{"parts":[{"text":"test"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"MINIMAL"}}}""") as JsonObject,
+            ModelSpec("pg-gemini-4-argon", CatalogModel("gemini-4-argon")),
+            ThoughtSignatures(),
+        )
+        assertEquals("LOW", nativeArgonMinimal["generationConfig"]["thinkingConfig"]["thinkingLevel"].text)
+
+        val nativeHydrogenMax = RequestConversion.gemini(
+            ApiProtocol.GEMINI,
+            parseJson("""{"contents":[{"parts":[{"text":"test"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"MAX"}}}""") as JsonObject,
+            ModelSpec("pg-gemini-4-hydrogen", CatalogModel("gemini-4-hydrogen")),
+            ThoughtSignatures(),
+        )
+        assertEquals("XHIGH", nativeHydrogenMax["generationConfig"]["thinkingConfig"]["thinkingLevel"].text)
+
+        val gapModel = CatalogModel("gemini-gap-test", thinkingLevels = listOf("MINIMAL", "HIGH"))
+        assertEquals("MINIMAL", gapModel.clampThinkingLevel("low"))
+        assertEquals("HIGH", gapModel.clampThinkingLevel("medium"))
+        assertEquals("HIGH", gapModel.clampThinkingLevel("max"))
     }
 
     @Test fun nativeNullThoughtsDefaultsToTrue() {
@@ -327,6 +450,11 @@ class ProtocolTest {
         assertNull(temporary.cooldown("gemini-4-neon"))
         val region = UpstreamFailure(403, "Region not supported.")
         assertEquals(UpstreamFailureKind.REGION, region.kind)
+        val topLevelRpcRegion = UpstreamFailure(403, """[7,"Region not supported."]""")
+        assertEquals(UpstreamFailureKind.REGION, topLevelRpcRegion.kind)
+        assertEquals("Region not supported.", topLevelRpcRegion.message)
+        val xssiTopLevelRegion = UpstreamFailure(400, ")]}'\n[9,\"User location is not supported for the API use.\"]")
+        assertEquals(UpstreamFailureKind.REGION, xssiTopLevelRegion.kind)
         assertEquals(UpstreamFailureKind.AUTH, UpstreamFailure(403, "The caller does not have permission").kind)
     }
 
@@ -468,6 +596,59 @@ class ProtocolTest {
         val output = DiagnosticRedaction.sanitize(input)
         assertFalse("fixture" in output)
         assertEquals(5, Regex("<redacted>").findAll(output).count())
+
+        val truncatedCookieJson = "[\n    {\n        \"name\": \"SAPISID\",\n        \"value\": \"Ywib6G09wKgsuOaT/AEkL0kk2J1] 检测到等级：Pro"
+        val sanitizedJson = DiagnosticRedaction.sanitize(truncatedCookieJson)
+        assertFalse("Ywib6G09wKgsuOaT" in sanitizedJson)
+        assertEquals(sanitizedJson, DiagnosticRedaction.sanitize(sanitizedJson))
+
+        val reversedCookieJson = """{"value":"secret]with}brackets","name":"__Secure-1PSIDRTS"}"""
+        val sanitizedReversed = DiagnosticRedaction.sanitize(reversedCookieJson)
+        assertEquals("""{"value":"<redacted>","name":"__Secure-1PSIDRTS"}""", sanitizedReversed)
+        assertEquals(sanitizedReversed, DiagnosticRedaction.sanitize(sanitizedReversed))
+
+        val rtsForwardJson = """{"name":"__Secure-3PSIDRTS","value":"a]b}c"}"""
+        val sanitizedRts = DiagnosticRedaction.sanitize(rtsForwardJson)
+        assertEquals("""{"name":"__Secure-3PSIDRTS","value":"<redacted>"}""", sanitizedRts)
+        assertEquals(sanitizedRts, DiagnosticRedaction.sanitize(sanitizedRts))
+
+        val alphabeticalCookieJson = """[{"domain":".google.com","expirationDate":1800000000,"hostOnly":false,"httpOnly":true,"value":"very-long-secret-value","name":"SAPISID"}]"""
+        assertTrue(DiagnosticRedaction.looksLikeCookie(truncatedCookieJson))
+        assertTrue(DiagnosticRedaction.looksLikeCookie(alphabeticalCookieJson))
+        assertTrue(DiagnosticRedaction.looksLikeCookie(alphabeticalCookieJson.take(80)))
+        assertTrue(DiagnosticRedaction.looksLikeCookie("__Secure-1PSIDRTS=abc; __Secure-3PSIDRTS=def"))
+        assertFalse(DiagnosticRedaction.looksLikeCookie("账号 1"))
+        assertFalse(DiagnosticRedaction.looksLikeCookie("my-pro-account"))
+    }
+
+    @Test fun browserUserAgentAlignsWebViewClientHintBrandsToChrome() {
+        val ua = BrowserUserAgent.fromWebView(
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/AP2A; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/136.0.7103.60 Mobile Safari/537.36",
+        )
+        assertFalse("; wv" in ua)
+        assertFalse("Version/4.0" in ua)
+
+        val aligned = BrowserUserAgent.alignClientHintBrands(
+            listOf(
+                BrowserUserAgent.ClientHintBrand("Android WebView", "136", "136.0.7103.60"),
+                BrowserUserAgent.ClientHintBrand("Chromium", "136", "136.0.7103.60"),
+                BrowserUserAgent.ClientHintBrand("Not.A/Brand", "99", "99.0.0.0"),
+            ),
+            ua,
+        )
+        assertEquals(
+            listOf(
+                BrowserUserAgent.ClientHintBrand("Google Chrome", "136", "136.0.7103.60"),
+                BrowserUserAgent.ClientHintBrand("Chromium", "136", "136.0.7103.60"),
+                BrowserUserAgent.ClientHintBrand("Not.A/Brand", "99", "99.0.0.0"),
+            ),
+            aligned,
+        )
+
+        val synthesized = BrowserUserAgent.alignClientHintBrands(emptyList(), ua)
+        assertEquals(listOf("Not;A=Brand", "Chromium", "Google Chrome"), synthesized.map { it.brand })
+        assertEquals("136", synthesized.last().majorVersion)
+        assertEquals("136.0.7103.60", synthesized.last().fullVersion)
     }
 
     @Test fun quotaDayUsesPacificDaylightSavingsAndLocalTwentyFourHourTime() {

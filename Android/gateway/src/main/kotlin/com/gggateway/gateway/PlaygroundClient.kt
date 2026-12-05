@@ -20,7 +20,10 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.Connection
+import okhttp3.ConnectionPool
 import okhttp3.CookieJar
+import okhttp3.EventListener
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -42,9 +45,16 @@ class PlaygroundClient(
     private val rpcBase: String = Playground.RPC,
     private val onRegionPaused: (suspend (String) -> Unit)? = null,
 ) {
-    private val http = OkHttpClient.Builder().cookieJar(CookieJar.NO_COOKIES).followRedirects(false)
-        .followSslRedirects(false).retryOnConnectionFailure(false).connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(1_800, TimeUnit.SECONDS).callTimeout(1_800, TimeUnit.SECONDS).build()
+    private val connectionPool = ConnectionPool()
+    private val http = OkHttpClient.Builder().connectionPool(connectionPool).cookieJar(CookieJar.NO_COOKIES)
+        .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
+        .connectTimeout(15, TimeUnit.SECONDS).readTimeout(1_800, TimeUnit.SECONDS)
+        .callTimeout(1_800, TimeUnit.SECONDS).pingInterval(30, TimeUnit.SECONDS)
+        .eventListener(object : EventListener() {
+            override fun connectionReleased(call: Call, connection: Connection) {
+                if (!enabled || state.snapshot.regionPause != null) connectionPool.evictAll()
+            }
+        }).build()
     private val metadataClient = http.newBuilder().callTimeout(12, TimeUnit.SECONDS).build()
     private class ActiveCall(val accountId: String) {
         @Volatile var accountCancelled = false
@@ -60,10 +70,12 @@ class PlaygroundClient(
     fun stop() {
         enabled = false
         active.keys.forEach(Call::cancel)
+        http.connectionPool.evictAll()
     }
 
     fun cancelAllForRegion() {
         active.keys.forEach(Call::cancel)
+        http.connectionPool.evictAll()
     }
 
     fun cancelAccount(account: String) {
@@ -341,7 +353,7 @@ class PlaygroundClient(
                         if (roundProduced || continuingOutput) throw GatewayFailure(503, "账号状态已变更，本次调用已停止。")
                         break
                     }
-                    val failure = error as? GatewayFailure ?: GatewayFailure(502, "上游连接失败：${error.message ?: error.javaClass.simpleName}")
+                    val failure = error as? GatewayFailure ?: classifyUpstreamTransportFailure(error, hadOutput = roundProduced)
                     last = failure
                     logs.log("Upstream", "[${account.label}] HTTP ${failure.status} ${failure.message}", LogLevel.WARN)
                     val isTransient404 = failure is UpstreamFailure && failure.status == 404 && failure.kind == UpstreamFailureKind.HIGH_DEMAND
@@ -446,6 +458,7 @@ class PlaygroundClient(
             val message = Playground.REGION_PAUSE_NOTICE
             state.update { it.copy(regionPause = message) }
             active.keys.filterNot { it == call }.forEach(Call::cancel)
+            http.connectionPool.evictAll()
             onRegionPaused?.invoke(message)
             logs.log("Upstream", message, LogLevel.ERROR)
             throw RegionPaused(message)
@@ -502,6 +515,9 @@ class PlaygroundClient(
             call.cancel()
             watcher.cancel()
             active.remove(call)
+            if (!enabled || state.snapshot.regionPause != null) {
+                http.connectionPool.evictAll()
+            }
         }
     }
 

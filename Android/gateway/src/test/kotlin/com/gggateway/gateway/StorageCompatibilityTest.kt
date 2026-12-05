@@ -29,6 +29,7 @@ class StorageCompatibilityTest {
         """)
         assertEquals("gemini-fixture", state.config.normalized().apiKey)
         assertEquals(GatewayConfig.DEFAULT_PORT, state.config.normalized().port)
+        assertTrue(state.config.compatibleRoutes)
         assertEquals(1025, state.config.copy(port = 1025).normalized().port)
         assertEquals(AccountTier.UNKNOWN, state.accounts.single().tier)
         val model = state.accounts.single().models!!.single()
@@ -58,8 +59,8 @@ class StorageCompatibilityTest {
 
         val neon = assertNotNull(byName["gemini-4-neon"])
         assertNull(neon.thinkingLevels)
-        assertEquals(listOf("MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"), neon.effectiveThinkingLevels)
-        assertEquals(listOf("-minimal", "-low", "-medium", "-high", "-xhigh"), neon.supportedThinkingVariants().map { it.first })
+        assertEquals(listOf("LOW", "MEDIUM", "HIGH", "XHIGH"), neon.effectiveThinkingLevels)
+        assertEquals(listOf("-low", "-medium", "-high", "-xhigh"), neon.supportedThinkingVariants().map { it.first })
 
         val carbon = assertNotNull(byName["gemini-4-carbon"])
         assertEquals(listOf("LOW", "MEDIUM", "HIGH"), carbon.effectiveThinkingLevels)

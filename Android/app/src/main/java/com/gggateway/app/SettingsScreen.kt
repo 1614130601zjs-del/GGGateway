@@ -134,6 +134,8 @@ internal fun SettingsScreen(runtime: BridgeRuntime, nav: BridgeNavigation, confi
         settingsSection("服务与接入参数") {
             NumberSetting("服务端口", config.port, GatewayConfig.PORT_RANGE, step = 0) { port -> save { it.copy(port = port) } }
             ToggleSetting("兼容 localhost 访问", config.ipv6Loopback) { enabled -> save { it.copy(ipv6Loopback = enabled) } }
+            ToggleSetting("兼容非标准请求路径", config.compatibleRoutes) { enabled -> save { it.copy(compatibleRoutes = enabled) } }
+            SettingsDescription("开启后，客户端地址多填或漏填 /v1、/v1beta 时仍可正常调用。")
             ToggleSetting("允许局域网访问", config.allowLan) { enabled -> save { it.copy(allowLan = enabled) } }
             SettingsDescription("开启后，同局域网设备（含 Wi-Fi、个人热点、Tailscale 等私网 IPv4）可通过局域网地址与 API Key 接入（明文 HTTP，仅建议在可信网络使用）。")
             HorizontalDivider()

@@ -338,7 +338,45 @@ object WaaShellBridge {
             "<body><ms-prompt-box><textarea id=\"gg-prompt-input\"></textarea></ms-prompt-box></body>\n" +
             "</html>"
 
+    const val COMPATIBILITY_SHELL_CSP =
+        "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; " +
+            "img-src data: blob:; media-src data: blob:; font-src data:; frame-src https://aistudio.google.com; " +
+            "connect-src 'none'; worker-src 'none'; object-src 'none'; form-action 'none'"
+
+    const val COMPATIBILITY_SHELL_HTML =
+        "<!doctype html>\n" +
+            "<html lang=\"en\">\n" +
+            "<head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"$COMPATIBILITY_SHELL_CSP\"><title>Google AI Studio</title></head>\n" +
+            "<body><ms-prompt-box><textarea id=\"gg-prompt-input\"></textarea></ms-prompt-box></body>\n" +
+            "</html>"
+
+    const val SANDBOX_FRAME_CSP =
+        "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; " +
+            "img-src data: blob:; media-src data: blob:; font-src data:; frame-src 'none'; " +
+            "connect-src 'none'; worker-src 'none'; object-src 'none'; form-action 'none'"
+
+    val SANDBOX_FRAME_HEADERS: Map<String, String> = mapOf(
+        "Cache-Control" to "no-store",
+        "Content-Security-Policy" to SANDBOX_FRAME_CSP,
+    )
+
     const val SANDBOX_FRAME_HTML = "<!DOCTYPE html>"
+
+    fun classifyInvalidProof(proof: String): String {
+        if (proof.isEmpty()) return "empty"
+        val kind = when {
+            proof.startsWith("FNL", ignoreCase = true) -> when {
+                "SecurityError" in proof -> "FNL/SecurityError"
+                "TypeError" in proof -> "FNL/TypeError"
+                "ReferenceError" in proof -> "FNL/ReferenceError"
+                else -> "FNL"
+            }
+            proof.startsWith("~") -> "tilde-error"
+            proof.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' } -> "hex-fallback"
+            else -> "non-bang"
+        }
+        return "$kind, len=${proof.length}"
+    }
 
     enum class CompatibilityShellDecision { PASS_LOCAL, SYNTHETIC_SANDBOX_HTML, BLOCK_EMPTY }
 

@@ -833,19 +833,30 @@ enum APIConverters {
         if thinking["includeThoughts"]?.boolValue == nil {
             thinking["includeThoughts"] = .bool(true)
         }
-        if let rawLevel = thinking["thinkingLevel"]?.stringValue {
-            let upper = rawLevel.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-            if spec.supportsThinkingLevel(upper) {
-                thinking["thinkingLevel"] = .string(upper)
+        let rawLevel = thinking["thinkingLevel"]?.stringValue ?? thinking["thinking_level"]?.stringValue
+        thinking.removeValue(forKey: "thinking_level")
+        let upperLevel = rawLevel?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let explicitBudget = thinking["thinkingBudget"]?.intValue ?? thinking["thinking_budget"]?.intValue
+        thinking.removeValue(forKey: "thinking_budget")
+        if let explicitBudget, thinking["thinkingBudget"] == nil {
+            thinking["thinkingBudget"] = .int(Int64(explicitBudget))
+        }
+        let explicitlyDisabled = upperLevel == "NONE" || explicitBudget == 0
+
+        if let suffixLevel = spec.thinkingLevel {
+            thinking["thinkingLevel"] = .string(spec.clampThinkingLevel(suffixLevel) ?? suffixLevel)
+            thinking.removeValue(forKey: "thinkingBudget")
+        } else if explicitlyDisabled {
+            thinking.removeValue(forKey: "thinkingLevel")
+            thinking["includeThoughts"] = .bool(false)
+            thinking["thinkingBudget"] = .int(0)
+        } else if let upperLevel {
+            if let clamped = spec.clampThinkingLevel(upperLevel) {
+                thinking["thinkingLevel"] = .string(clamped)
+                thinking.removeValue(forKey: "thinkingBudget")
             } else {
                 thinking.removeValue(forKey: "thinkingLevel")
             }
-        }
-        if let level = spec.thinkingLevel {
-            thinking.removeValue(forKey: "thinking_level")
-            thinking.removeValue(forKey: "thinkingBudget")
-            thinking.removeValue(forKey: "thinking_budget")
-            thinking["thinkingLevel"] = .string(level)
         }
         genConfig["thinkingConfig"] = .object(thinking)
     }
@@ -864,6 +875,10 @@ enum APIConverters {
             extraGoogleThinking["includeThoughts"]?.boolValue
         ]
         var includeThoughts = boolCandidates.compactMap { $0 }.first
+
+        if spec.thinkingLevel != nil {
+            return includeThoughts.map { ["includeThoughts": .bool($0)] }
+        }
 
         let rawLevel: String? = [
             obj["thinking_level"]?.stringValue,
@@ -956,21 +971,10 @@ enum APIConverters {
         let lower = effort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if lower == "none" { return ("thinkingBudget", .int(0)) }
         if spec.supportsThinkingLevelControl {
-            switch lower {
-            case "minimal": return ("thinkingLevel", .string("MINIMAL"))
-            case "low": return ("thinkingLevel", .string("LOW"))
-            case "medium": return ("thinkingLevel", .string("MEDIUM"))
-            case "xhigh":
-                if spec.supportsThinkingLevel("XHIGH") {
-                    return ("thinkingLevel", .string("XHIGH"))
-                }
-                let fallback = spec.supportsThinkingLevel("HIGH") ? "HIGH" : (spec.effectiveThinkingLevels.last ?? "HIGH")
-                return ("thinkingLevel", .string(fallback))
-            case "high", "max":
-                let fallback = spec.supportsThinkingLevel("HIGH") ? "HIGH" : (spec.effectiveThinkingLevels.last ?? "HIGH")
-                return ("thinkingLevel", .string(fallback))
-            default: return (nil, nil)
+            if let clamped = spec.clampThinkingLevel(lower) {
+                return ("thinkingLevel", .string(clamped))
             }
+            return (nil, nil)
         }
         switch lower {
         case "minimal": return ("thinkingBudget", .int(1))

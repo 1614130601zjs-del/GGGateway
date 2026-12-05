@@ -77,6 +77,100 @@ final class HTTPWireParserTests: XCTestCase {
         XCTAssertThrowsError(try LocalBrowserAccess.origin(for: octalHost, port: 18080, hasAPIKey: true, allowLANAccess: true))
     }
 
+    func testLeadingDoubleSlashTargetParsesAsOriginPathAndStillRejectsMalformedTargets() async throws {
+        let doubleSlash = try await head(path: "//v1/chat/completions?key=sample")
+        XCTAssertEqual(doubleSlash.path, "//v1/chat/completions")
+        XCTAssertEqual(doubleSlash.query["key"], "sample")
+
+        let hostLikeDoubleSlash = try await head(path: "//evil.test:9999/v1/models?alt=sse")
+        XCTAssertEqual(hostLikeDoubleSlash.path, "//evil.test:9999/v1/models")
+        XCTAssertEqual(hostLikeDoubleSlash.query["alt"], "sse")
+
+        var optionsStar = reader(["OPTIONS * HTTP/1.1\r\nHost: localhost:18080\r\n\r\n"])
+        let rawOptionsHead = try await optionsStar.readHead()
+        let optionsHead = try XCTUnwrap(rawOptionsHead)
+        XCTAssertEqual(optionsHead.method, "OPTIONS")
+        XCTAssertEqual(optionsHead.path, "*")
+
+        for invalidLine in [
+            "GET http://localhost:18080/v1/models HTTP/1.1",
+            "GET /v1/models#frag HTTP/1.1",
+            "GET * HTTP/1.1"
+        ] {
+            var parser = reader(["\(invalidLine)\r\nHost: localhost:18080\r\n\r\n"])
+            do {
+                _ = try await parser.readHead()
+                XCTFail("Expected 400 for \(invalidLine)")
+            } catch let error as HTTPRequestError {
+                XCTAssertEqual(error.status, 400)
+            }
+        }
+    }
+
+    func testCompatibleRoutesRewriteNonStandardPathsAndHonorToggle() throws {
+        XCTAssertTrue(ProxyConfig.default.compatibleRoutes)
+        let decodedLegacy = try JSONDecoder().decode(ProxyConfig.self, from: Data("{}".utf8))
+        XCTAssertTrue(decodedLegacy.compatibleRoutes)
+        let decodedDisabled = try JSONDecoder().decode(ProxyConfig.self, from: Data(#"{"compatibleRoutes":false}"#.utf8))
+        XCTAssertFalse(decodedDisabled.compatibleRoutes)
+
+        let rewrittenCases: [(String, String, APIProtocolKind)] = [
+            ("/v1beta/models", "/v1beta/models", .gemini),
+            ("/v1beta/v1beta/models", "/v1beta/models", .gemini),
+            ("/v1beta/models/models", "/v1beta/models", .gemini),
+            ("/v1/v1beta/models/", "/v1beta/models", .gemini),
+            ("/v1/v1beta/models/models", "/v1beta/models", .gemini),
+            ("//v1beta//models//", "/v1beta/models", .gemini),
+            ("/models", "/v1/models", .openAI),
+            ("/v1/v1/models", "/v1/models", .openAI),
+            ("/v1/models/models", "/v1/models", .openAI),
+            ("/v1beta/v1/models", "/v1/models", .openAI),
+            ("/v1beta/models/v1/models", "/v1/models", .openAI),
+            ("/api/v1/models/", "/v1/models", .openAI),
+            ("//v1//models/", "/v1/models", .openAI),
+            ("/chat/completions", "/v1/chat/completions", .openAI),
+            ("/v1/v1/chat/completions", "/v1/chat/completions", .openAI),
+            ("/v1/chat/completions/chat/completions", "/v1/chat/completions", .openAI),
+            ("//v1//chat/completions/", "/v1/chat/completions", .openAI),
+            ("/v1/v1beta/models/pg-gemini-4-neon:generateContent", "/v1beta/models/pg-gemini-4-neon:generateContent", .gemini),
+            ("/v1beta/v1beta/models/pg-gemini-4-neon:streamGenerateContent/", "/v1beta/models/pg-gemini-4-neon:streamGenerateContent", .gemini),
+            ("/v1/v1/models/pg-gemini-4-neon:generateContent", "/v1/models/pg-gemini-4-neon:generateContent", .gemini),
+            ("/models/pg-gemini-4-neon:streamGenerateContent", "/v1beta/models/pg-gemini-4-neon:streamGenerateContent", .gemini)
+        ]
+        for (raw, expected, expectedKind) in rewrittenCases {
+            let actual = GatewayRoutePath.canonical(raw, compatible: true)
+            XCTAssertEqual(actual, expected, "Compatible path rewrite failed for \(raw)")
+            XCTAssertEqual(ClientAPIError.inferredProtocolKind(path: actual), expectedKind, "Protocol kind mismatch for \(raw)")
+            XCTAssertEqual(GatewayRoutePath.canonical(raw, compatible: false), raw, "Strict mode should preserve \(raw)")
+        }
+
+        for untouched in [
+            "/mymodels",
+            "/mychat/completions",
+            "/v1/chat/completions/extra",
+            "/v1beta/models/:generateContent",
+            "/v1beta/models/a:b:generateContent",
+            "/v1beta/models/a/b:generateContent",
+            "/foo/pg-gemini-4-neon:generateContent",
+            "*"
+        ] {
+            let canonical = GatewayRoutePath.canonical(untouched, compatible: true)
+            XCTAssertNotEqual(canonical, "/v1/models")
+            XCTAssertNotEqual(canonical, "/v1beta/models")
+            XCTAssertNotEqual(canonical, "/v1/chat/completions")
+            XCTAssertNil(GatewayRoutePath.parseGeminiAction(canonical), "Should not match Gemini action: \(untouched)")
+        }
+
+        let streamTarget = GatewayRoutePath.parseGeminiAction("/v1beta/models/pg-gemini-4-neon:streamGenerateContent")
+        XCTAssertEqual(streamTarget?.model, "pg-gemini-4-neon")
+        XCTAssertEqual(streamTarget?.isStream, true)
+        let syncTarget = GatewayRoutePath.parseGeminiAction("/v1/models/pg-gemini-4-neon:generateContent")
+        XCTAssertEqual(syncTarget?.model, "pg-gemini-4-neon")
+        XCTAssertEqual(syncTarget?.isStream, false)
+        XCTAssertNil(GatewayRoutePath.parseGeminiAction("/v1beta/models/a/b:generateContent"))
+        XCTAssertNil(GatewayRoutePath.parseGeminiAction("/v1beta/models/a:b:generateContent"))
+    }
+
     private func assertRejected(_ headers: String, body: String, status: Int) async throws {
         var parser = reader(["POST / HTTP/1.1\r\nHost: localhost:18080\r\n\(headers)\r\n\r\n", body])
         do {

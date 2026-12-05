@@ -265,6 +265,8 @@ struct SettingsView: View {
 
             Toggle("兼容 localhost 访问", isOn: $container.config.bindIPv6Loopback)
 
+            Toggle("兼容非标准请求路径", isOn: $container.config.compatibleRoutes)
+
             Toggle("允许局域网访问", isOn: Binding(
                 get: { container.config.allowLANAccess },
                 set: { enabled in
@@ -282,7 +284,7 @@ struct SettingsView: View {
         } header: {
             Text("服务与接入参数")
         } footer: {
-            Text("开启「允许局域网访问」后，同局域网设备（含 Wi-Fi、个人热点、Tailscale 等私网 IPv4）可通过局域网地址与 API Key 接入（明文 HTTP，仅建议在可信网络使用）。默认使用「轻量 WAA 桥接」，若遇签名异常可临时切回「完整网页兼容」。")
+            Text("开启「兼容非标准请求路径」后，客户端地址多填或漏填 /v1、/v1beta 时仍可正常调用。开启「允许局域网访问」后，同局域网设备（含 Wi-Fi、个人热点、Tailscale 等私网 IPv4）可通过局域网地址与 API Key 接入（明文 HTTP，仅建议在可信网络使用）。默认使用「轻量 WAA 桥接」，若遇签名异常可临时切回「完整网页兼容」。")
         }
     }
 

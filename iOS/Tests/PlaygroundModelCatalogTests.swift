@@ -259,8 +259,8 @@ final class PlaygroundModelCatalogTests: XCTestCase {
 
         let neon = try XCTUnwrap(byID["gemini-4-neon"])
         XCTAssertNil(neon.thinkingLevels)
-        XCTAssertEqual(neon.effectiveThinkingLevels, ["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"])
-        XCTAssertEqual(neon.supportedThinkingSuffixes.map(\.suffix), ["-minimal", "-low", "-medium", "-high", "-xhigh"])
+        XCTAssertEqual(neon.effectiveThinkingLevels, ["LOW", "MEDIUM", "HIGH", "XHIGH"])
+        XCTAssertEqual(neon.supportedThinkingSuffixes.map(\.suffix), ["-low", "-medium", "-high", "-xhigh"])
 
         let carbon = try XCTUnwrap(byID["gemini-4-carbon"])
         XCTAssertEqual(carbon.effectiveThinkingLevels, ["LOW", "MEDIUM", "HIGH"])
@@ -278,6 +278,116 @@ final class PlaygroundModelCatalogTests: XCTestCase {
 
         let gemma = try XCTUnwrap(byID["gemma-3-27b-it"])
         XCTAssertTrue(gemma.supportedThinkingSuffixes.isEmpty)
+    }
+
+    func testThinkingLevelsClampToModelMinAndMaxAcrossOpenAIAndGemini() throws {
+        let messages: JSONValue = .array([.object(["role": .string("user"), "content": .string("Think")])])
+        let argon = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-4-argon"))
+        let hydrogen = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-4-hydrogen"))
+        let flash3 = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-3-flash-preview"))
+
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-4-argon-minimal"))
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-4-hydrogen-minimal"))
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-3.8-flash-minimal"))
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-3.1-pro-preview-minimal"))
+
+        let argonMinimal = try APIConverters.openAIToGeminiRequest(
+            .object(["messages": messages, "reasoning_effort": .string("minimal")]), spec: argon
+        )
+        XCTAssertEqual(argonMinimal["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("LOW"))
+
+        let argonMax = try APIConverters.openAIToGeminiRequest(
+            .object(["messages": messages, "reasoning_effort": .string("max")]), spec: argon
+        )
+        XCTAssertEqual(argonMax["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("HIGH"))
+
+        let hydrogenMin = try APIConverters.openAIToGeminiRequest(
+            .object(["messages": messages, "reasoning_effort": .string("minimal")]), spec: hydrogen
+        )
+        XCTAssertEqual(hydrogenMin["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("LOW"))
+
+        let hydrogenMax = try APIConverters.openAIToGeminiRequest(
+            .object(["messages": messages, "reasoning_effort": .string("max")]), spec: hydrogen
+        )
+        XCTAssertEqual(hydrogenMax["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("XHIGH"))
+
+        let flashXHigh = try APIConverters.openAIToGeminiRequest(
+            .object(["messages": messages, "reasoning_effort": .string("xhigh")]), spec: flash3
+        )
+        XCTAssertEqual(flashXHigh["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("HIGH"))
+
+        let nativeMinimal = try APIConverters.prepareNativeGeminiRequest(
+            .object([
+                "contents": .array([.object(["parts": .array([.object(["text": .string("hi")])])])]),
+                "generationConfig": .object(["thinkingConfig": .object(["thinkingLevel": .string("MINIMAL")])])
+            ]),
+            spec: argon
+        )
+        XCTAssertEqual(nativeMinimal["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("LOW"))
+
+        let nativeMax = try APIConverters.prepareNativeGeminiRequest(
+            .object([
+                "contents": .array([.object(["parts": .array([.object(["text": .string("hi")])])])]),
+                "generationConfig": .object(["thinkingConfig": .object(["thinkingLevel": .string("MAX")])])
+            ]),
+            spec: hydrogen
+        )
+        XCTAssertEqual(nativeMax["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("XHIGH"))
+
+        let disabled = try APIConverters.openAIToGeminiRequest(
+            .object(["messages": messages, "reasoning_effort": .string("none")]), spec: argon
+        )
+        XCTAssertEqual(disabled["generationConfig"]?["thinkingConfig"]?["includeThoughts"], .bool(false))
+        XCTAssertEqual(disabled["generationConfig"]?["thinkingConfig"]?["thinkingBudget"], .int(0))
+        XCTAssertNil(disabled["generationConfig"]?["thinkingConfig"]?["thinkingLevel"])
+
+        let argonHigh = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-4-argon-high"))
+        let nativeDisabledWithSuffix = try APIConverters.prepareNativeGeminiRequest(
+            .object([
+                "contents": .array([.object(["parts": .array([.object(["text": .string("hi")])])])]),
+                "generationConfig": .object(["thinkingConfig": .object(["thinkingLevel": .string("NONE")])])
+            ]),
+            spec: argonHigh
+        )
+        XCTAssertEqual(nativeDisabledWithSuffix["generationConfig"]?["thinkingConfig"]?["includeThoughts"], .bool(true))
+        XCTAssertEqual(nativeDisabledWithSuffix["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("HIGH"))
+        XCTAssertNil(nativeDisabledWithSuffix["generationConfig"]?["thinkingConfig"]?["thinkingBudget"])
+
+        let openAIDisabledWithSuffix = try APIConverters.openAIToGeminiRequest(
+            .object(["messages": messages, "reasoning_effort": .string("none")]), spec: argonHigh
+        )
+        XCTAssertEqual(openAIDisabledWithSuffix["generationConfig"]?["thinkingConfig"]?["includeThoughts"], .bool(true))
+        XCTAssertEqual(openAIDisabledWithSuffix["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("HIGH"))
+        XCTAssertNil(openAIDisabledWithSuffix["generationConfig"]?["thinkingConfig"]?["thinkingBudget"])
+
+        let openAIExplicitHideWithSuffix = try APIConverters.openAIToGeminiRequest(
+            .object(["messages": messages, "reasoning_effort": .string("none"), "include_thoughts": .bool(false)]), spec: argonHigh
+        )
+        XCTAssertEqual(openAIExplicitHideWithSuffix["generationConfig"]?["thinkingConfig"]?["includeThoughts"], .bool(false))
+        XCTAssertEqual(openAIExplicitHideWithSuffix["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("HIGH"))
+        XCTAssertNil(openAIExplicitHideWithSuffix["generationConfig"]?["thinkingConfig"]?["thinkingBudget"])
+
+        let nativeExplicitHideWithSuffix = try APIConverters.prepareNativeGeminiRequest(
+            .object([
+                "contents": .array([.object(["parts": .array([.object(["text": .string("hi")])])])]),
+                "generationConfig": .object(["thinkingConfig": .object(["thinkingBudget": .int(0), "includeThoughts": .bool(false)])])
+            ]),
+            spec: argonHigh
+        )
+        XCTAssertEqual(nativeExplicitHideWithSuffix["generationConfig"]?["thinkingConfig"]?["includeThoughts"], .bool(false))
+        XCTAssertEqual(nativeExplicitHideWithSuffix["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("HIGH"))
+        XCTAssertNil(nativeExplicitHideWithSuffix["generationConfig"]?["thinkingConfig"]?["thinkingBudget"])
+
+        let gapSpec = PlaygroundModelSpec(
+            displayModel: "pg-gemini-gap",
+            upstreamModel: "gemini-gap",
+            thinkingLevel: nil,
+            supportedThinkingLevels: ["MINIMAL", "HIGH"]
+        )
+        XCTAssertEqual(gapSpec.clampThinkingLevel("low"), "MINIMAL")
+        XCTAssertEqual(gapSpec.clampThinkingLevel("medium"), "HIGH")
+        XCTAssertEqual(gapSpec.clampThinkingLevel("max"), "HIGH")
+        XCTAssertNil(gapSpec.clampThinkingLevel("turbo"))
     }
 
     func testBenefitTierDecodingTreatsOmittedDefaultEnumAsFree() throws {

@@ -103,6 +103,7 @@ import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.gggateway.gateway.Account
+import com.gggateway.gateway.DiagnosticRedaction
 import com.gggateway.gateway.Cooldown
 import com.gggateway.gateway.GatewayPhase
 import com.gggateway.gateway.GatewayPreferences
@@ -544,17 +545,34 @@ internal fun AccountActionsMenu(runtime: BridgeRuntime, nav: BridgeNavigation, a
     }
     action?.let { selected ->
         var label by rememberSaveable(account.id, selected) { mutableStateOf(account.label) }
+        var cookiePasteWarning by rememberSaveable(account.id, selected) { mutableStateOf(false) }
+        val cleanLabel = DiagnosticRedaction.sanitizeAccountLabel(label)
+        val labelLooksLikeCookie = cookiePasteWarning || DiagnosticRedaction.looksLikeCookie(label)
         AlertDialog(onDismissRequest = { action = null }, title = { Text(selected.label) }, text = {
             when (selected) {
-                AccountAction.RENAME -> OutlinedTextField(value = label, onValueChange = { label = it.take(80) }, label = { Text("账号名称") }, singleLine = true)
+                AccountAction.RENAME -> OutlinedTextField(
+                    value = label,
+                    onValueChange = { next ->
+                        if (DiagnosticRedaction.looksLikeCookie(next)) {
+                            cookiePasteWarning = true
+                        } else {
+                            cookiePasteWarning = false
+                            label = next.replace(Regex("[\r\n]+"), " ").take(80)
+                        }
+                    },
+                    label = { Text("账号名称") },
+                    isError = labelLooksLikeCookie,
+                    supportingText = if (labelLooksLikeCookie) ({ Text("这里填写账号名称，请不要粘贴 Cookie。") }) else null,
+                    singleLine = true,
+                )
                 AccountAction.DELETE -> Text("删除「${account.label}」并清除其本地登录状态和网页数据？")
             }
         }, dismissButton = { TextButton(onClick = { action = null }) { Text("取消") } }, confirmButton = {
-            TextButton(enabled = selected != AccountAction.RENAME || label.isNotBlank(), onClick = {
+            TextButton(enabled = selected != AccountAction.RENAME || (cleanLabel.isNotEmpty() && !DiagnosticRedaction.looksLikeCookie(label)), onClick = {
                 action = null
                 runtime.scope.perform(runtime) {
                     when (selected) {
-                        AccountAction.RENAME -> runtime.state.updateAccount(account.id) { it.copy(label = label.trim()) }
+                        AccountAction.RENAME -> runtime.state.updateAccount(account.id) { it.copy(label = cleanLabel) }
                         AccountAction.DELETE -> runtime.signers.delete(account)
                     }
                 }
@@ -655,13 +673,32 @@ private fun AccountOrder(
 @Composable
 internal fun AddAccountScreen(runtime: BridgeRuntime, nav: BridgeNavigation, count: Int) {
     var label by rememberSaveable { mutableStateOf("") }
+    var cookiePasteWarning by rememberSaveable { mutableStateOf(false) }
     val defaultLabel = "账号 ${count + 1}"
-    val accountLabel = label.trim().ifEmpty { defaultLabel }
+    val labelLooksLikeCookie = cookiePasteWarning || DiagnosticRedaction.looksLikeCookie(label)
+    val accountLabel = DiagnosticRedaction.sanitizeAccountLabel(label)
+        .takeUnless { it.isEmpty() || DiagnosticRedaction.looksLikeCookie(it) } ?: defaultLabel
     val webView by runtime.signers.webViewSupport.collectAsStateWithLifecycle()
     val loginIssue = runtime.signers.loginIssue(null, webView)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp).imePadding(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        OutlinedTextField(value = label, onValueChange = { label = it.take(80) }, label = { Text("账号名称（可选）") },
-            placeholder = { Text(defaultLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(
+            value = label,
+            onValueChange = { next ->
+                if (DiagnosticRedaction.looksLikeCookie(next)) {
+                    cookiePasteWarning = true
+                    if (DiagnosticRedaction.looksLikeCookie(label)) label = ""
+                } else {
+                    cookiePasteWarning = false
+                    label = next.replace(Regex("[\r\n]+"), " ").take(80)
+                }
+            },
+            label = { Text("账号名称（可选）") },
+            placeholder = { Text(defaultLabel) },
+            isError = labelLooksLikeCookie,
+            supportingText = if (labelLooksLikeCookie) ({ Text("检测到粘贴了 Cookie，请点下方「导入 Cookie」粘贴。") }) else null,
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
         GatewayCard {
             Button(onClick = { nav.open(Page.Login(null, accountLabel)) }, enabled = loginIssue == null,
                 modifier = Modifier.fillMaxWidth()) {

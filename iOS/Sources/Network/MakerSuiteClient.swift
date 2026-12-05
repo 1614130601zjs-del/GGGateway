@@ -10,6 +10,7 @@ final class MakerSuiteClient: @unchecked Sendable {
         case allCooldown(retryAfterSeconds: Int)
         case httpError(MakerSuiteHTTPError)
         case invalidWireStream(String)
+        case transportError(status: Int, message: String)
 
         var errorDescription: String? {
             switch self {
@@ -31,6 +32,8 @@ final class MakerSuiteClient: @unchecked Sendable {
                 return "上游 HTTP \(failure.statusCode): \(failure.message)"
             case .invalidWireStream(let msg):
                 return msg
+            case .transportError(_, let message):
+                return message
             }
         }
 
@@ -42,7 +45,58 @@ final class MakerSuiteClient: @unchecked Sendable {
             case .allCooldown: return 429
             case .httpError(let failure): return failure.statusCode
             case .invalidWireStream: return 502
+            case .transportError(let status, _): return status
             }
+        }
+
+        static func classifyTransportError(_ error: Error, hadOutput: Bool = false) -> UpstreamError? {
+            if error is UpstreamError || error is CancellationError || error is AccountSignerInstance.SignerError {
+                return nil
+            }
+            let nsError = error as NSError
+            let detail = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isFakeIP = detail.range(of: #"\b198\.1[89]\.\d{1,3}\.\d{1,3}\b"#, options: .regularExpression) != nil
+
+            if nsError.domain == NSURLErrorDomain {
+                switch URLError.Code(rawValue: nsError.code) {
+                case .timedOut:
+                    return .transportError(status: 504, message: "上游连接或等待响应超时（\(detail)）")
+                case .cannotFindHost, .dnsLookupFailed:
+                    return .transportError(status: 502, message: "无法解析上游域名，请检查网络连接或代理配置（\(detail)）")
+                case .notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff:
+                    return .transportError(status: 502, message: "本机当前无可用网络连接，请检查网络或代理（\(detail)）")
+                case .cannotConnectToHost:
+                    if isFakeIP {
+                        return .transportError(status: 502, message: "无法连接代理 Fake-IP（\(detail)），请检查代理是否运行或分流设置。")
+                    }
+                    return .transportError(status: 502, message: "无法连接到上游服务器，请检查代理节点是否可用（\(detail)）")
+                case .networkConnectionLost:
+                    if isFakeIP {
+                        return .transportError(status: 502, message: "代理 Fake-IP 连接中断（\(detail)），请检查代理是否运行或分流设置。")
+                    }
+                    return .transportError(
+                        status: 502,
+                        message: hadOutput ? "上游或代理在生成中途断开连接（\(detail)）" : "上游或代理连接中断（\(detail)）"
+                    )
+                case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
+                     .serverCertificateNotYetValid, .serverCertificateHasUnknownRoot, .clientCertificateRejected:
+                    return .transportError(status: 502, message: "上游 TLS 安全连接失败，请检查代理节点或系统时间（\(detail)）")
+                default:
+                    return .transportError(status: 502, message: "上游连接失败：\(detail)")
+                }
+            }
+            if nsError.domain == NSPOSIXErrorDomain {
+                if nsError.code == Int(ECONNABORTED) || nsError.code == Int(ENETUNREACH) || nsError.code == Int(EHOSTUNREACH) {
+                    return .transportError(status: 502, message: "本机网络中断，常见于切后台、切网或代理重启（\(detail)）")
+                }
+                if nsError.code == Int(ECONNRESET) || nsError.code == Int(EPIPE) {
+                    return .transportError(
+                        status: 502,
+                        message: hadOutput ? "上游或代理在生成中途意外断开连接（\(detail)）" : "上游或代理连接意外中断（\(detail)）"
+                    )
+                }
+            }
+            return nil
         }
 
         var retryAfterSeconds: Int? {
@@ -540,15 +594,16 @@ final class MakerSuiteClient: @unchecked Sendable {
                     break
                 } catch {
                     try Task.checkCancellation()
-                    switch error as? UpstreamError {
-                    case .regionPaused?, .serviceNotRunning?: throw error
+                    let reportedError = UpstreamError.classifyTransportError(error, hadOutput: hasYieldedAnyChunk) ?? error
+                    switch reportedError as? UpstreamError {
+                    case .regionPaused?, .serviceNotRunning?: throw reportedError
                     default: break
                     }
-                    lastError = error
-                    trace.add(.failed, "\(account.label) · \(error.localizedDescription)")
+                    lastError = reportedError
+                    trace.add(.failed, "\(account.label) · \(reportedError.localizedDescription)")
 
                     let failure: MakerSuiteHTTPError?
-                    if case .httpError(let response)? = error as? UpstreamError {
+                    if case .httpError(let response)? = reportedError as? UpstreamError {
                         failure = response
                         logger.warn("Upstream", "[\(requestID)] 第 \(attempt) 次尝试收到 HTTP \(response.statusCode)，账号[\(account.label)]，原因 \(response.kind)")
                         capture?.appendUpstreamData(Data(response.rawBody.utf8))
@@ -572,7 +627,7 @@ final class MakerSuiteClient: @unchecked Sendable {
                         }
                     } else {
                         failure = nil
-                        logger.warn("Upstream", "[\(requestID)] 第 \(attempt) 次尝试失败，账号[\(account.label)]：\(error.localizedDescription)")
+                        logger.warn("Upstream", "[\(requestID)] 第 \(attempt) 次尝试失败，账号[\(account.label)]：\(reportedError.localizedDescription)")
                     }
 
                     switch MakerSuiteRetryAction(
@@ -581,12 +636,12 @@ final class MakerSuiteClient: @unchecked Sendable {
                     ) {
                     case .pauseRegion(let message):
                         await pauseForRegion(message, currentCallID: callID)
-                        throw error
+                        throw reportedError
                     case .rejectRequest:
-                        throw error
+                        throw reportedError
                     case .stopAfterOutput:
                         await MainActor.run { pool.recordOutcome(accountID: account.id, revision: account.modelCatalogRevision, success: false) }
-                        throw error
+                        throw reportedError
                     case .refreshSession:
                         authRefreshUsed = true
                         forceRebootstrap = true
@@ -623,7 +678,7 @@ final class MakerSuiteClient: @unchecked Sendable {
                     }
                     if outputContinuation?.token != nil {
                         // A continuation checkpoint belongs to the active request and account.
-                        throw error
+                        throw reportedError
                     }
                     if index + 1 < candidates.count {
                         logger.warn("Pool", "[\(requestID)] 账号[\(account.label)] 请求失败，正在切换下一个账号")

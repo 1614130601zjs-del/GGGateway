@@ -370,6 +370,16 @@ class WaaProtocolTest {
                 acceptHeader = "text/html",
             ),
         )
+        assertTrue("connect-src 'none'" in WaaShellBridge.COMPATIBILITY_SHELL_HTML)
+        assertTrue("worker-src 'none'" in WaaShellBridge.COMPATIBILITY_SHELL_HTML)
+        assertTrue("connect-src 'none'" in WaaShellBridge.SANDBOX_FRAME_HEADERS["Content-Security-Policy"].orEmpty())
+        assertTrue("worker-src 'none'" in WaaShellBridge.SANDBOX_FRAME_HEADERS["Content-Security-Policy"].orEmpty())
+
+        assertEquals("empty", WaaShellBridge.classifyInvalidProof(""))
+        assertEquals("FNL/SecurityError, len=31", WaaShellBridge.classifyInvalidProof("FNL82,1,1,29,1,SecurityError: x"))
+        assertFalse("secret" in WaaShellBridge.classifyInvalidProof("secret-payload-should-not-log"))
+        assertEquals("tilde-error, len=10", WaaShellBridge.classifyInvalidProof("~bad-state"))
+        assertEquals("hex-fallback, len=8", WaaShellBridge.classifyInvalidProof("deadbeef"))
     }
 
     @Test fun incrementalRefreshChallengeWithoutInterpreterFieldsLoadsFromCache() = runBlocking {

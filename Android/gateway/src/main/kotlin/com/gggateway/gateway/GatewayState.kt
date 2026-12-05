@@ -124,6 +124,7 @@ data class GatewayConfig(
     val port: Int = DEFAULT_PORT,
     val ipv6Loopback: Boolean = true,
     val allowLan: Boolean = false,
+    val compatibleRoutes: Boolean = true,
     val apiKey: String = LocalApiKey.generate(),
     val routing: RoutingStrategy = RoutingStrategy.STICKY,
     val autoRetry: Boolean = false,

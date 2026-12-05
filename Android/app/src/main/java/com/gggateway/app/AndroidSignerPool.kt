@@ -16,6 +16,7 @@ import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -77,6 +78,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
@@ -958,7 +960,7 @@ class AndroidSignerPool(
                 view.settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = !compatibilityShell
-                    if (compatibilityShell) blockNetworkLoads = true
+                    if (compatibilityShell) cacheMode = WebSettings.LOAD_NO_CACHE
                     allowFileAccess = false
                     allowContentAccess = false
                     setSupportMultipleWindows(false)
@@ -1511,6 +1513,43 @@ class AndroidSignerPool(
         }
 
         private inner class PageClient : WebViewClient() {
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                if (!compatibilityShell) return null
+                val url = request.url
+                val accept = request.requestHeaders?.entries
+                    ?.firstOrNull { it.key.equals("Accept", ignoreCase = true) }?.value
+                return when (
+                    WaaShellBridge.classifyCompatibilityShellRequest(
+                        scheme = url.scheme,
+                        host = url.host,
+                        port = url.port,
+                        userInfo = url.userInfo,
+                        path = url.path,
+                        method = request.method,
+                        isForMainFrame = request.isForMainFrame,
+                        acceptHeader = accept,
+                    )
+                ) {
+                    WaaShellBridge.CompatibilityShellDecision.PASS_LOCAL -> null
+                    WaaShellBridge.CompatibilityShellDecision.SYNTHETIC_SANDBOX_HTML -> WebResourceResponse(
+                        "text/html",
+                        "utf-8",
+                        200,
+                        "OK",
+                        mapOf("Cache-Control" to "no-store"),
+                        ByteArrayInputStream(WaaShellBridge.SANDBOX_FRAME_HTML.toByteArray(Charsets.UTF_8)),
+                    )
+                    WaaShellBridge.CompatibilityShellDecision.BLOCK_EMPTY -> WebResourceResponse(
+                        "text/plain",
+                        "utf-8",
+                        204,
+                        "No Content",
+                        mapOf("Cache-Control" to "no-store"),
+                        ByteArrayInputStream(ByteArray(0)),
+                    )
+                }
+            }
+
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 if (!request.isForMainFrame || allowsNavigation(request.url)) return false
                 if (alive && (loading.value || navigation.value.ready.isNullOrEmpty())) fail("网页跳转到了未支持的地址。")

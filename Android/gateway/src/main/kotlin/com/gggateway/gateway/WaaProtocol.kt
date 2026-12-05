@@ -338,6 +338,40 @@ object WaaShellBridge {
             "<body><ms-prompt-box><textarea id=\"gg-prompt-input\"></textarea></ms-prompt-box></body>\n" +
             "</html>"
 
+    const val SANDBOX_FRAME_HTML = "<!DOCTYPE html>"
+
+    enum class CompatibilityShellDecision { PASS_LOCAL, SYNTHETIC_SANDBOX_HTML, BLOCK_EMPTY }
+
+    fun classifyCompatibilityShellRequest(
+        scheme: String?,
+        host: String?,
+        port: Int,
+        userInfo: String?,
+        path: String?,
+        method: String?,
+        isForMainFrame: Boolean,
+        acceptHeader: String?,
+    ): CompatibilityShellDecision {
+        val normalizedScheme = scheme?.lowercase(Locale.ROOT)
+        if (normalizedScheme == "data" || normalizedScheme == "about" || normalizedScheme == "blob") {
+            return CompatibilityShellDecision.PASS_LOCAL
+        }
+        val sameStudioOrigin = normalizedScheme == "https" &&
+            host.equals("aistudio.google.com", ignoreCase = true) &&
+            port in setOf(-1, 443) &&
+            userInfo == null
+        val isSandboxFrame = !isForMainFrame &&
+            method.equals("GET", ignoreCase = true) &&
+            sameStudioOrigin &&
+            (path?.contains("bscframe", ignoreCase = true) == true ||
+                acceptHeader?.contains("text/html", ignoreCase = true) == true)
+        return if (isSandboxFrame) {
+            CompatibilityShellDecision.SYNTHETIC_SANDBOX_HTML
+        } else {
+            CompatibilityShellDecision.BLOCK_EMPTY
+        }
+    }
+
     private fun jsString(text: String): String = JsonPrimitive(text).toString()
 
     fun initVmExpression(

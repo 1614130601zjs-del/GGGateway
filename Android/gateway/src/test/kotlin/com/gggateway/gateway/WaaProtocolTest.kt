@@ -278,6 +278,100 @@ class WaaProtocolTest {
         assertEquals("same-site", material.headers()["sec-fetch-site"])
     }
 
+    @Test fun compatibilityShellServesSameOriginBotGuardSandboxFrameLocallyAndBlocksNetwork() {
+        assertEquals(
+            WaaShellBridge.CompatibilityShellDecision.SYNTHETIC_SANDBOX_HTML,
+            WaaShellBridge.classifyCompatibilityShellRequest(
+                scheme = "https",
+                host = "aistudio.google.com",
+                port = -1,
+                userInfo = null,
+                path = "/app/_/bscframe",
+                method = "GET",
+                isForMainFrame = false,
+                acceptHeader = "text/html,application/xhtml+xml",
+            ),
+        )
+        assertEquals(
+            WaaShellBridge.CompatibilityShellDecision.SYNTHETIC_SANDBOX_HTML,
+            WaaShellBridge.classifyCompatibilityShellRequest(
+                scheme = "https",
+                host = "aistudio.google.com",
+                port = 443,
+                userInfo = null,
+                path = "/app/_/bscframe",
+                method = "GET",
+                isForMainFrame = false,
+                acceptHeader = "*/*",
+            ),
+        )
+        assertEquals(
+            WaaShellBridge.CompatibilityShellDecision.PASS_LOCAL,
+            WaaShellBridge.classifyCompatibilityShellRequest(
+                scheme = "about",
+                host = null,
+                port = -1,
+                userInfo = null,
+                path = "blank",
+                method = "GET",
+                isForMainFrame = true,
+                acceptHeader = null,
+            ),
+        )
+        assertEquals(
+            WaaShellBridge.CompatibilityShellDecision.BLOCK_EMPTY,
+            WaaShellBridge.classifyCompatibilityShellRequest(
+                scheme = "https",
+                host = "aistudio.google.com",
+                port = -1,
+                userInfo = null,
+                path = "/favicon.ico",
+                method = "GET",
+                isForMainFrame = false,
+                acceptHeader = "image/webp,*/*",
+            ),
+        )
+        assertEquals(
+            WaaShellBridge.CompatibilityShellDecision.BLOCK_EMPTY,
+            WaaShellBridge.classifyCompatibilityShellRequest(
+                scheme = "https",
+                host = "www.google.com",
+                port = -1,
+                userInfo = null,
+                path = "/app/_/bscframe",
+                method = "GET",
+                isForMainFrame = false,
+                acceptHeader = "text/html",
+            ),
+        )
+        assertEquals(
+            WaaShellBridge.CompatibilityShellDecision.BLOCK_EMPTY,
+            WaaShellBridge.classifyCompatibilityShellRequest(
+                scheme = "https",
+                host = "aistudio.google.com",
+                port = -1,
+                userInfo = null,
+                path = "/prompts/new_chat",
+                method = "GET",
+                isForMainFrame = true,
+                acceptHeader = "text/html",
+            ),
+        )
+        assertEquals(
+            WaaShellBridge.CompatibilityShellDecision.BLOCK_EMPTY,
+            WaaShellBridge.classifyCompatibilityShellRequest(
+                scheme = "https",
+                host = "aistudio.google.com",
+                port = -1,
+                userInfo = null,
+                path = "/app/_/bscframe",
+                method = "POST",
+                isForMainFrame = false,
+                acceptHeader = "text/html",
+            ),
+        )
+    }
+
     @Test fun incrementalRefreshChallengeWithoutInterpreterFieldsLoadsFromCache() = runBlocking {
         val dir = Files.createTempDirectory("waa-refresh-test").toFile()
         try {

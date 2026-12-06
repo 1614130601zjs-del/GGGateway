@@ -144,6 +144,7 @@ data class GatewayConfig(
     val floatingOverlay: Boolean = false,
     val overlayStyle: OverlayStyle = OverlayStyle.ORB,
     val appearance: Appearance = Appearance.SYSTEM,
+    val completionChime: Boolean = true,
 ) {
     companion object {
         const val DEFAULT_PORT = 18080

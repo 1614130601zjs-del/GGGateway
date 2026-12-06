@@ -187,6 +187,8 @@ internal fun SettingsScreen(runtime: BridgeRuntime, nav: BridgeNavigation, confi
                 onEnabledChange = { enabled -> save { it.copy(floatingOverlay = enabled) } },
                 onStyleChange = { style -> save { it.copy(overlayStyle = style) } },
             )
+            HorizontalDivider()
+            ToggleSetting("生成完成提示音", config.completionChime) { enabled -> save { it.copy(completionChime = enabled) } }
         }
         settingsSection("自动重试", "启用后，上游高负载或临时限流时，在输出前用同一账号重试。") {
             ToggleSetting("启用自动重试", config.autoRetry) { enabled -> save { it.copy(autoRetry = enabled) } }

@@ -9,6 +9,8 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -48,6 +50,11 @@ class GatewayService : Service() {
     private var cleanup: Job? = null
     private var receivedCommand: Long? = null
     private var latestStartId = 0
+
+    // 生成结束提示音：悬浮球状态颜色太小/太容易被忽略，靠它才能在没盯着屏幕时也知道"结束了"。
+    private var chimeUpdates: Job? = null
+    private var toneGenerator: ToneGenerator? = null
+    private var previousActiveInvocationIds: Set<String> = emptySet()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -182,7 +189,26 @@ class GatewayService : Service() {
                 }
             }
         }
+        chimeUpdates?.cancel()
+        previousActiveInvocationIds = emptySet()
+        chimeUpdates = scope.launch {
+            combine(runtime.invocations.visible, runtime.state.state) { visible, settings ->
+                visible.values.filter { it.status == InvocationStatus.ACTIVE }.map { it.id }.toSet() to settings.config.completionChime
+            }.collect { (activeIds, chimeEnabled) ->
+                if (!owns(command)) return@collect
+                val justFinished = previousActiveInvocationIds - activeIds
+                previousActiveInvocationIds = activeIds
+                if (chimeEnabled && justFinished.isNotEmpty()) playCompletionChime()
+            }
+        }
         running?.start()
+    }
+
+    private fun playCompletionChime() {
+        runCatching {
+            val tone = toneGenerator ?: ToneGenerator(AudioManager.STREAM_NOTIFICATION, 80).also { toneGenerator = it }
+            tone.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
+        }
     }
 
     private fun shutDown(command: Long) {
@@ -191,6 +217,9 @@ class GatewayService : Service() {
         running = null
         notificationUpdates?.cancel()
         overlayUpdates?.cancel()
+        chimeUpdates?.cancel()
+        toneGenerator?.release()
+        toneGenerator = null
         watchOverlayPermission(false)
         overlay?.hide()
         val earlierCleanup = cleanup
@@ -215,6 +244,8 @@ class GatewayService : Service() {
         watchOverlayPermission(false)
         overlay?.hide()
         overlay = null
+        toneGenerator?.release()
+        toneGenerator = null
         if (command != null && owns(command)) runtime.scope.launch(Dispatchers.Main.immediate) {
             previous?.join()
             stopping?.join()

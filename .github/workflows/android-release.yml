@@ -5,6 +5,7 @@ on:
   push:
     tags:
       - "android-v*"
+  workflow_dispatch:
 
 permissions:
   contents: write

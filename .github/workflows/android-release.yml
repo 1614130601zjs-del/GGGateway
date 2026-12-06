@@ -6,6 +6,10 @@ on:
     tags:
       - "android-v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build (e.g. android-v0.1.6). Leave blank to use the ref this run was triggered from."
+        required: false
 
 permissions:
   contents: write
@@ -35,6 +39,7 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           if [[ -z "$ANDROID_KEYSTORE_BASE64" || -z "$ANDROID_KEYSTORE_PASSWORD" || -z "$ANDROID_KEY_ALIAS" || -z "$ANDROID_KEY_PASSWORD" ]]; then
@@ -42,13 +47,15 @@ jobs:
             exit 1
           fi
 
+          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
           version_name=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts | head -n 1)
           expected_tag="android-v${version_name}"
-          if [[ -z "$version_name" || "$GITHUB_REF_NAME" != "$expected_tag" ]]; then
-            printf '::error::Tag %s does not match Android versionName %s (expected %s).\n' "$GITHUB_REF_NAME" "$version_name" "$expected_tag"
+          if [[ -z "$version_name" || "$tag" != "$expected_tag" ]]; then
+            printf '::error::Tag %s does not match Android versionName %s (expected %s).\n' "$tag" "$version_name" "$expected_tag"
             exit 1
           fi
           printf 'version=%s\n' "$version_name" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5
@@ -98,7 +105,7 @@ jobs:
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
           version="${{ steps.verify.outputs.version }}"
-          tag="$GITHUB_REF_NAME"
+          tag="${{ steps.verify.outputs.tag }}"
           apk_path="${{ steps.apk.outputs.path }}"
           if is_draft=$(gh release view "$tag" --json isDraft --jq '.isDraft' 2>/dev/null); then
             if [[ "$is_draft" == "true" ]]; then

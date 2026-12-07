@@ -28,7 +28,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -56,9 +55,8 @@ class GatewayService : Service() {
     private var chimeUpdates: Job? = null
     private var toneGenerator: ToneGenerator? = null
     private var previousActiveInvocationIds: Set<String> = emptySet()
-    // 提示音有时会被其他声音盖掉，补一个悬浮球短暂变绿的视觉信号，双保险。
+    // 提示音有时会被其他声音盖掉，补一个悬浮球变绿的视觉信号：一直停留在绿色，直到下一次重roll才恢复。
     private val completionFlash = MutableStateFlow(false)
-    private var flashResetJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -204,9 +202,12 @@ class GatewayService : Service() {
                 if (!owns(command)) return@collect
                 val justFinished = previousActiveInvocationIds - activeIds
                 previousActiveInvocationIds = activeIds
-                if (justFinished.isNotEmpty()) {
+                if (activeIds.isNotEmpty()) {
+                    // 新一轮生成（重roll）开始了，清掉上一轮留下的绿色。
+                    completionFlash.value = false
+                } else if (justFinished.isNotEmpty()) {
                     if (chimeEnabled) playCompletionChime()
-                    triggerCompletionFlash()
+                    completionFlash.value = true
                 }
             }
         }
@@ -220,15 +221,6 @@ class GatewayService : Service() {
         }
     }
 
-    private fun triggerCompletionFlash() {
-        completionFlash.value = true
-        flashResetJob?.cancel()
-        flashResetJob = scope.launch {
-            delay(1100)
-            completionFlash.value = false
-        }
-    }
-
     private fun shutDown(command: Long) {
         receivedCommand = command
         val previous = running?.also { it.cancel() }
@@ -236,7 +228,6 @@ class GatewayService : Service() {
         notificationUpdates?.cancel()
         overlayUpdates?.cancel()
         chimeUpdates?.cancel()
-        flashResetJob?.cancel()
         completionFlash.value = false
         toneGenerator?.release()
         toneGenerator = null

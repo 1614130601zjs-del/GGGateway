@@ -40,6 +40,7 @@ internal enum class OverlayOrbState {
     RUNNING,
     GENERATING,
     ERROR,
+    COMPLETED,
 }
 
 internal class FloatingOverlayController(
@@ -531,6 +532,7 @@ internal class FloatingOverlayController(
             ringPaint.strokeWidth = when (orbState) {
                 OverlayOrbState.GENERATING -> baseStroke * 1.25f
                 OverlayOrbState.ERROR -> baseStroke * 1.15f
+                OverlayOrbState.COMPLETED -> baseStroke * 1.3f
                 else -> baseStroke
             }
             ringPaint.color = when (orbState) {
@@ -544,6 +546,7 @@ internal class FloatingOverlayController(
                     0.35f + breathPhase * 0.45f,
                 )
                 OverlayOrbState.ERROR -> colorWithAlpha(if (darkTheme) 0xFFF06A72.toInt() else 0xFFD73847.toInt(), if (darkTheme) 0.88f else 0.82f)
+                OverlayOrbState.COMPLETED -> colorWithAlpha(if (darkTheme) 0xFF5FE089.toInt() else 0xFF1FA75A.toInt(), if (darkTheme) 0.92f else 0.86f)
             }
             canvas.drawCircle(cx, cy, orbRadius - ringPaint.strokeWidth / 2f, ringPaint)
 

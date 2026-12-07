@@ -28,6 +28,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -55,6 +56,9 @@ class GatewayService : Service() {
     private var chimeUpdates: Job? = null
     private var toneGenerator: ToneGenerator? = null
     private var previousActiveInvocationIds: Set<String> = emptySet()
+    // 提示音有时会被其他声音盖掉，补一个悬浮球短暂变绿的视觉信号，双保险。
+    private val completionFlash = MutableStateFlow(false)
+    private var flashResetJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -177,6 +181,8 @@ class GatewayService : Service() {
                     Appearance.SYSTEM -> sysDark
                 }
                 OverlaySpec(enabled && permitted, orbState, dark, settings.config.overlayStyle)
+            }.combine(completionFlash) { spec, flashing ->
+                if (flashing && spec.state == OverlayOrbState.RUNNING) spec.copy(state = OverlayOrbState.COMPLETED) else spec
             }.distinctUntilChanged().collect { spec ->
                 if (!owns(command)) return@collect
                 if (spec.active) {
@@ -198,7 +204,10 @@ class GatewayService : Service() {
                 if (!owns(command)) return@collect
                 val justFinished = previousActiveInvocationIds - activeIds
                 previousActiveInvocationIds = activeIds
-                if (chimeEnabled && justFinished.isNotEmpty()) playCompletionChime()
+                if (justFinished.isNotEmpty()) {
+                    if (chimeEnabled) playCompletionChime()
+                    triggerCompletionFlash()
+                }
             }
         }
         running?.start()
@@ -211,6 +220,15 @@ class GatewayService : Service() {
         }
     }
 
+    private fun triggerCompletionFlash() {
+        completionFlash.value = true
+        flashResetJob?.cancel()
+        flashResetJob = scope.launch {
+            delay(1100)
+            completionFlash.value = false
+        }
+    }
+
     private fun shutDown(command: Long) {
         receivedCommand = command
         val previous = running?.also { it.cancel() }
@@ -218,6 +236,8 @@ class GatewayService : Service() {
         notificationUpdates?.cancel()
         overlayUpdates?.cancel()
         chimeUpdates?.cancel()
+        flashResetJob?.cancel()
+        completionFlash.value = false
         toneGenerator?.release()
         toneGenerator = null
         watchOverlayPermission(false)

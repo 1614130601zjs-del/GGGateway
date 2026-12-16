@@ -16,10 +16,12 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.gggateway.gateway.Appearance
+import com.gggateway.gateway.CaptureCategory
 import com.gggateway.gateway.GatewayPhase
 import com.gggateway.gateway.InvocationStatus
 import com.gggateway.gateway.LogLevel
 import com.gggateway.gateway.OverlayStyle
+import com.gggateway.gateway.decodeCapturedText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -184,9 +186,11 @@ class GatewayService : Service() {
             }.distinctUntilChanged().collect { spec ->
                 if (!owns(command)) return@collect
                 if (spec.active) {
-                    val controller = overlay ?: FloatingOverlayController(this@GatewayService) { message ->
-                        runtime.logs.log("Overlay", message, LogLevel.WARN)
-                    }.also { overlay = it }
+                    val controller = overlay ?: FloatingOverlayController(
+                        this@GatewayService,
+                        onError = { message -> runtime.logs.log("Overlay", message, LogLevel.WARN) },
+                        onFetchLatestCapture = ::fetchLatestCaptureText,
+                    ).also { overlay = it }
                     controller.show(spec.state, spec.dark, spec.style)
                 } else {
                     overlay?.hide()
@@ -212,6 +216,33 @@ class GatewayService : Service() {
             }
         }
         running?.start()
+    }
+
+    // 悬浮球卡片的"复制正文"：找最近一条已落盘的对话捕获记录，按协议把它解析成可读正文。
+    // 和"保存请求与响应"开关共用同一份数据——没开那个开关，或者还没攒下记录，就如实告诉她。
+    private fun fetchLatestCaptureText(callback: (LatestCaptureResult) -> Unit) {
+        scope.launch(Dispatchers.Main.immediate) {
+            if (!runtime.state.snapshot.config.saveCaptures) {
+                callback(LatestCaptureResult.Disabled)
+                return@launch
+            }
+            val summary = runtime.captures.summaries.value.firstOrNull { it.category == CaptureCategory.CHAT }
+            if (summary == null) {
+                callback(LatestCaptureResult.Empty)
+                return@launch
+            }
+            val merged = withContext(Dispatchers.IO) { runtime.captures.detail(summary.id) }?.clientMergedResponse
+            val decoded = merged?.let { decodeCapturedText(summary.protocolKind, it) }
+            if (decoded.isNullOrBlank()) {
+                callback(LatestCaptureResult.Empty)
+            } else {
+                val label = runCatching {
+                    java.time.Instant.parse(summary.createdAt).atZone(java.time.ZoneId.systemDefault())
+                        .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"))
+                }.getOrDefault(summary.createdAt)
+                callback(LatestCaptureResult.Ready(decoded, label))
+            }
+        }
     }
 
     private fun playCompletionChime() {

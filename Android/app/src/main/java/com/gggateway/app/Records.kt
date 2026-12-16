@@ -127,6 +127,7 @@ import com.gggateway.gateway.CaptureCategory
 import com.gggateway.gateway.CaptureSummary
 import com.gggateway.gateway.CapturePreview
 import com.gggateway.gateway.Catalog
+import com.gggateway.gateway.decodeCapturedText
 import com.gggateway.gateway.GatewayPhase
 import com.gggateway.gateway.InvocationCounts
 import com.gggateway.gateway.InvocationEvent
@@ -1941,7 +1942,7 @@ private fun RuntimeLogRow(entry: RuntimeLog) {
 private fun RuntimeLog.dumpLine(): String = "[$timestamp] [$level] [$category] $message"
 
 private enum class CaptureSide(val label: String) { REQUEST("请求"), UPSTREAM("上游响应"), CLIENT("返回客户端") }
-private enum class CaptureFormat(val label: String) { MERGED("合并结果"), FRAGMENTS("流式分片"), RAW("原始报文") }
+private enum class CaptureFormat(val label: String) { TEXT("正文"), MERGED("合并结果"), FRAGMENTS("流式分片"), RAW("原始报文") }
 private const val captureTruncationNotice = "[内容过长，已截断]"
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1975,7 +1976,7 @@ internal fun CaptureScreen(runtime: BridgeRuntime, nav: BridgeNavigation, id: St
         return
     }
     var side by rememberSaveable { mutableStateOf(CaptureSide.REQUEST) }
-    var preferred by rememberSaveable(side) { mutableStateOf(if (side == CaptureSide.CLIENT) CaptureFormat.MERGED else CaptureFormat.RAW) }
+    var preferred by rememberSaveable(side) { mutableStateOf(if (side == CaptureSide.CLIENT) CaptureFormat.TEXT else CaptureFormat.RAW) }
     var prefersWire by rememberSaveable { mutableStateOf(false) }
     var preferredRound by rememberSaveable { mutableIntStateOf(entry.upstreamRounds.firstOrNull()?.number ?: 1) }
     val wireRounds = remember(entry) { entry.upstreamRounds.filter { it.wireBody.isNotBlank() } }
@@ -2005,8 +2006,13 @@ internal fun CaptureScreen(runtime: BridgeRuntime, nav: BridgeNavigation, id: St
     val fragmentsTruncated = remember(fragments, fragmentLimitReached) {
         fragmentLimitReached || fragments.any { it.trimEnd().endsWith(captureTruncationNotice) }
     }
-    val modes = remember(preview, merged, fragments, fragmentLimitReached, entry.summary.stream) {
+    // 上游始终以 Gemini 协议落盘（无论客户端用的是哪种协议），只有返回客户端的合并结果才按客户端协议解析。
+    val decodedText = remember(merged, side, entry.summary.protocolKind) {
+        decodeCapturedText(if (side == CaptureSide.UPSTREAM) "Gemini" else entry.summary.protocolKind, merged)
+    }
+    val modes = remember(preview, merged, fragments, fragmentLimitReached, decodedText, entry.summary.stream) {
         buildList {
+            if (!decodedText.isNullOrBlank()) add(CaptureFormat.TEXT)
             if (merged.isNotBlank() && merged.trim() != preview.trim()) add(CaptureFormat.MERGED)
             if (fragments.size > 1 || fragmentLimitReached || entry.summary.stream && fragments.singleOrNull()?.trim()?.let { it != preview.trim() } == true) {
                 add(CaptureFormat.FRAGMENTS)
@@ -2017,6 +2023,7 @@ internal fun CaptureScreen(runtime: BridgeRuntime, nav: BridgeNavigation, id: St
     }
     val format = preferred.takeIf { it in modes } ?: CaptureFormat.RAW.takeIf { it in modes } ?: modes.firstOrNull()
     val text = when (format) {
+        CaptureFormat.TEXT -> decodedText.orEmpty()
         CaptureFormat.MERGED -> merged
         CaptureFormat.RAW -> preview
         else -> ""

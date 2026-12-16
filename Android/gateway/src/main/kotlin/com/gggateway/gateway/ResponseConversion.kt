@@ -279,3 +279,28 @@ internal class ResponseConversion(
             "prompt_tokens_details" to objectOf("cached_tokens" to value(count.cached)).takeIf { count.cached > 0 })
     }
 }
+
+/**
+ * 把捕获记录里保存的"合并结果"（协议原始 JSON，OpenAI 的 choices[].message.content 或
+ * Gemini 的 candidates[].content.parts[].text）解析成人能直接读的正文，供悬浮球卡片和
+ * 捕获详情页的"复制正文"使用。解析不出来（格式不对、被拦截且没有候选等）时返回 null，
+ * 调用方应回退到展示原始合并结果。
+ */
+fun decodeCapturedText(protocolKind: String, merged: String): String? {
+    if (merged.isBlank()) return null
+    val json = runCatching { gatewayJson.parseToJsonElement(merged) }.getOrNull() ?: return null
+    val text = if (protocolKind.equals("Gemini", ignoreCase = true)) {
+        val candidate = json["candidates"][0]
+        if (candidate == null) {
+            json["promptFeedback"]["blockReasonMessage"].text ?: json["promptFeedback"]["blockReason"].text
+        } else {
+            val parts = candidate["content"]["parts"] as? JsonArray
+            val assembled = parts?.mapNotNull { part -> if (part["thought"].boolean == true) null else part["text"].text }
+                ?.joinToString("").orEmpty()
+            assembled.takeIf(String::isNotBlank) ?: candidate["finishMessage"].text
+        }
+    } else {
+        json["choices"][0]["message"]["content"].text
+    }
+    return text?.takeIf(String::isNotBlank)
+}

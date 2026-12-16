@@ -13,6 +13,7 @@ import android.graphics.PixelFormat
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -21,9 +22,13 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
 import androidx.core.content.edit
 import com.gggateway.gateway.OverlayStyle
 import kotlin.math.PI
@@ -43,9 +48,21 @@ internal enum class OverlayOrbState {
     COMPLETED,
 }
 
+/** 点开悬浮球卡片时，最近一条已保存捕获记录的解析结果。 */
+internal sealed class LatestCaptureResult {
+    /** "保存请求与响应"没开，压根没有可找的记录。 */
+    object Disabled : LatestCaptureResult()
+
+    /** 开关开着，但还没有任何对话请求被捕获，或正文解析不出来。 */
+    object Empty : LatestCaptureResult()
+
+    data class Ready(val text: String, val timeLabel: String) : LatestCaptureResult()
+}
+
 internal class FloatingOverlayController(
     private val context: Context,
     private val onError: (String) -> Unit = {},
+    private val onFetchLatestCapture: ((LatestCaptureResult) -> Unit) -> Unit = { it(LatestCaptureResult.Empty) },
 ) {
     private enum class EdgeSide { LEFT, RIGHT }
 
@@ -83,6 +100,14 @@ internal class FloatingOverlayController(
     private var dockAnimator: ValueAnimator? = null
     private var snapAnimator: ValueAnimator? = null
     private val idleDockRunnable = Runnable { if (attached && attachedStyle == OverlayStyle.ORB && !dragging) animateDock(true) }
+
+    private var cardView: View? = null
+    private var cardParams: WindowManager.LayoutParams? = null
+    private var cardRequestToken = 0
+    private var cardStatusText: TextView? = null
+    private var cardCopyRow: TextView? = null
+    private var pendingCaptureText: String? = null
+    private val cardAutoCloseRunnable = Runnable { hideCaptureCard() }
 
     fun show(state: OverlayOrbState, dark: Boolean, style: OverlayStyle) {
         currentState = state
@@ -170,6 +195,7 @@ internal class FloatingOverlayController(
     }
 
     fun hide() {
+        hideCaptureCardImmediate()
         mainHandler.removeCallbacks(idleDockRunnable)
         dockAnimator?.cancel()
         dockAnimator = null
@@ -264,7 +290,7 @@ internal class FloatingOverlayController(
                         dragging = false
                         if (!wasDragging && event.actionMasked == MotionEvent.ACTION_UP) {
                             v.performClick()
-                            openGatewayApp()
+                            showCaptureCard()
                             scheduleIdleDock()
                         } else {
                             val centerX = params.x + params.width / 2f
@@ -290,6 +316,180 @@ internal class FloatingOverlayController(
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
         runCatching { context.startActivity(intent) }
+    }
+
+    // 点一下悬浮球弹出的小卡片：顶部是最近一条捕获记录的状态，"复制正文"把它解析成可读文字
+    // 直接拷走（哪怕那一轮没能传回酒馆），"打开 APP"保留原来点球进应用的入口。
+    @SuppressLint("ClickableViewAccessibility")
+    private fun showCaptureCard() {
+        hideCaptureCardImmediate()
+        val wm = windowManager ?: return
+        val orbParams = layoutParams ?: return
+        val token = ++cardRequestToken
+        val night = currentDark
+        val bg = if (night) 0xFF23262F.toInt() else 0xFFFFFFFF.toInt()
+        val fg = if (night) 0xFFF3F4F6.toInt() else 0xFF20242B.toInt()
+        val muted = if (night) 0xFFB0B8C4.toInt() else 0xFF687383.toInt()
+        val accent = 0xFF4C8DFF.toInt()
+        val cardWidth = dp(248f).roundToInt()
+
+        fun row(label: String, color: Int, onClick: () -> Unit) = TextView(context).apply {
+            text = label
+            setTextColor(color)
+            textSize = 13.5f
+            setPadding(0, dp(10f).roundToInt(), 0, dp(10f).roundToInt())
+            isClickable = true
+            setOnClickListener { onClick() }
+        }
+
+        fun divider() = View(context).apply {
+            setBackgroundColor(colorWithAlpha(muted, 0.18f))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1f).roundToInt())
+        }
+
+        val status = TextView(context).apply {
+            text = "正在查找最近一条缓存…"
+            setTextColor(muted)
+            textSize = 12.5f
+            setPadding(0, dp(4f).roundToInt(), 0, dp(10f).roundToInt())
+        }
+        val copyRow = row("复制正文", accent) { onCaptureCopyTapped() }.apply {
+            isEnabled = false
+            alpha = 0.4f
+        }
+        val openRow = row("打开 APP", fg) {
+            hideCaptureCard()
+            openGatewayApp()
+        }
+
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14f).roundToInt(), dp(12f).roundToInt(), dp(14f).roundToInt(), dp(2f).roundToInt())
+            background = GradientDrawable().apply {
+                cornerRadius = dp(14f)
+                setColor(bg)
+            }
+            elevation = dp(8f)
+            addView(TextView(context).apply {
+                text = "GG Gateway"
+                setTextColor(fg)
+                textSize = 14f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+            })
+            addView(status)
+            addView(divider())
+            addView(copyRow)
+            addView(divider())
+            addView(openRow)
+            setOnTouchListener { _, event ->
+                if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                    hideCaptureCard()
+                    true
+                } else false
+            }
+        }
+
+        val params = WindowManager.LayoutParams(
+            cardWidth, WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = if (side == EdgeSide.LEFT) orbParams.x + awakeSizePx + dp(8f).roundToInt() else orbParams.x - cardWidth - dp(8f).roundToInt()
+            y = orbParams.y
+        }
+
+        container.alpha = 0f
+        container.translationX = dp(if (side == EdgeSide.LEFT) -18f else 18f)
+        val added = runCatching { wm.addView(container, params) }
+        if (added.isFailure) return
+        cardView = container
+        cardParams = params
+        cardStatusText = status
+        cardCopyRow = copyRow
+
+        container.post {
+            if (cardView !== container) return@post
+            val (screenW, screenH) = screenBounds()
+            val h = container.height
+            params.y = (orbParams.y + awakeSizePx / 2 - h / 2).coerceIn(0, (screenH - h).coerceAtLeast(0))
+            params.x = params.x.coerceIn(0, (screenW - cardWidth).coerceAtLeast(0))
+            runCatching { wm.updateViewLayout(container, params) }
+            container.animate().alpha(1f).translationX(0f).setDuration(200).start()
+        }
+
+        mainHandler.removeCallbacks(cardAutoCloseRunnable)
+        mainHandler.postDelayed(cardAutoCloseRunnable, 30_000L)
+
+        onFetchLatestCapture { fetched ->
+            mainHandler.post {
+                if (token != cardRequestToken) return@post
+                applyCaptureResult(fetched)
+            }
+        }
+    }
+
+    private fun applyCaptureResult(result: LatestCaptureResult) {
+        val status = cardStatusText ?: return
+        val copyRow = cardCopyRow
+        when (result) {
+            is LatestCaptureResult.Disabled -> {
+                status.text = "未开启『保存请求与响应』，暂时拿不到缓存"
+                copyRow?.isEnabled = false
+                copyRow?.alpha = 0.4f
+                pendingCaptureText = null
+            }
+            is LatestCaptureResult.Empty -> {
+                status.text = "暂无可恢复的缓存记录"
+                copyRow?.isEnabled = false
+                copyRow?.alpha = 0.4f
+                pendingCaptureText = null
+            }
+            is LatestCaptureResult.Ready -> {
+                status.text = "最近一条 · ${result.timeLabel}"
+                copyRow?.isEnabled = true
+                copyRow?.alpha = 1f
+                pendingCaptureText = result.text
+            }
+        }
+    }
+
+    private fun onCaptureCopyTapped() {
+        val text = pendingCaptureText ?: return
+        runCatching { copyText(context, "GG Gateway 正文", text, sensitive = true) }
+            .onSuccess { Toast.makeText(context, "已复制正文", Toast.LENGTH_SHORT).show() }
+            .onFailure { onError("复制失败：${it.message ?: it.javaClass.simpleName}") }
+        hideCaptureCard()
+    }
+
+    private fun hideCaptureCard() {
+        val view = cardView ?: return
+        clearCardState()
+        view.animate().alpha(0f).setDuration(140).withEndAction {
+            runCatching { windowManager?.removeViewImmediate(view) }
+        }.start()
+    }
+
+    private fun hideCaptureCardImmediate() {
+        val view = cardView ?: return
+        clearCardState()
+        runCatching { windowManager?.removeViewImmediate(view) }
+    }
+
+    private fun clearCardState() {
+        cardView = null
+        cardParams = null
+        cardStatusText = null
+        cardCopyRow = null
+        pendingCaptureText = null
+        cardRequestToken++
+        mainHandler.removeCallbacks(cardAutoCloseRunnable)
+    }
+
+    private fun colorWithAlpha(color: Int, alphaFraction: Float): Int {
+        val alpha = (Color.alpha(color) * alphaFraction).roundToInt().coerceIn(0, 255)
+        return Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color))
     }
 
     private fun scheduleIdleDock() {

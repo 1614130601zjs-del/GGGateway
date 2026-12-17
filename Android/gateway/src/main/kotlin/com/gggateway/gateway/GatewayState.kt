@@ -145,6 +145,13 @@ data class GatewayConfig(
     val overlayStyle: OverlayStyle = OverlayStyle.ORB,
     val appearance: Appearance = Appearance.SYSTEM,
     val completionChime: Boolean = true,
+    // “复制正文”清洗开关：分幕外壳（<act_curtain>）和分段 JSON 展开不受这些控制，始终处理；
+    // 这几项对齐 ovo 的过滤勾选，默认跟 ovo 的默认值一致。
+    val captureTextStripThinking: Boolean = true,
+    val captureTextStripImgthink: Boolean = true,
+    val captureTextStripComments: Boolean = true,
+    val captureTextStripImgTags: Boolean = false,
+    val captureTextReflow: Boolean = true,
 ) {
     companion object {
         const val DEFAULT_PORT = 18080

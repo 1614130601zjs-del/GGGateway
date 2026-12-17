@@ -268,6 +268,13 @@ internal fun SettingsScreen(runtime: BridgeRuntime, nav: BridgeNavigation, confi
             ChoiceSetting("保留时间", config.captureHours, listOf(1, 6, 12, 24, 72, 168, 336, 720), ::retentionHours) { hours -> save { it.copy(captureHours = hours) } }
             StorageUsageRows(count = captureIndex.size.toLong(), bytes = bytes, limitMB = config.captureLimitMB)
             HorizontalDivider()
+            Text("复制正文时清洗", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            ToggleSetting("去除思维链/状态标签", config.captureTextStripThinking) { enabled -> save { it.copy(captureTextStripThinking = enabled) } }
+            ToggleSetting("去除生图思维链", config.captureTextStripImgthink) { enabled -> save { it.copy(captureTextStripImgthink = enabled) } }
+            ToggleSetting("去除 HTML 注释", config.captureTextStripComments) { enabled -> save { it.copy(captureTextStripComments = enabled) } }
+            ToggleSetting("去除生图标题/配图标签", config.captureTextStripImgTags) { enabled -> save { it.copy(captureTextStripImgTags = enabled) } }
+            ToggleSetting("自动恢复挤压的换行", config.captureTextReflow) { enabled -> save { it.copy(captureTextReflow = enabled) } }
+            HorizontalDivider()
             TextButton(onClick = { clear = ClearData.CAPTURES }, enabled = captureIndex.isNotEmpty(),
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {

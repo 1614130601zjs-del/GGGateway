@@ -4,16 +4,43 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
 /**
+ * “复制正文”清洗项，跟设置页里的开关一一对应（对齐 ovo 的过滤勾选）。
+ * 展开分段 JSON 和拆分幕（<act_curtain>）不受这里控制，在 [cleanCapturedText] 里始终处理——
+ * 这两项是格式还原，不是"要不要过滤"的选择。
+ */
+data class CaptureTextFilterOptions(
+    /** 去掉 <thinking>/<blend>/<electric>/<rainchain>/<story-record>/<xxs_postscript> 等思维链/结构标签。 */
+    val stripThinking: Boolean = true,
+    /** 去掉 <imgthink> 生图思维链块。 */
+    val stripImgthink: Boolean = true,
+    /** 去掉 HTML 注释（含断线留下的未闭合半截）。 */
+    val stripComments: Boolean = true,
+    /** 去掉独占一行的 title###...###/image###...### 装饰标签。 */
+    val stripImgTags: Boolean = false,
+    /** 把挤成一团没有换行的正文按标签结构重新分行。 */
+    val reflow: Boolean = true,
+) {
+    companion object {
+        fun from(config: GatewayConfig) = CaptureTextFilterOptions(
+            stripThinking = config.captureTextStripThinking,
+            stripImgthink = config.captureTextStripImgthink,
+            stripComments = config.captureTextStripComments,
+            stripImgTags = config.captureTextStripImgTags,
+            reflow = config.captureTextReflow,
+        )
+    }
+}
+
+/**
  * 把 decodeCapturedText() 拿到的"模型原话"再套一遍跟 OVO 缓存助手（ovo-parser / OVO Cache
  * Companion 1.0.20）同款的清洗：展开分段 JSON（seg_1/seg_2/...+tw_postscript，只取各段正文）、
- * 拆掉 OVO 的分幕外壳（<act_curtain>，保留幕内正文、丢掉标签本身）、去掉思维链/状态类标签
- * （<thinking>/<blend>/<electric>/<rainchain>/<story-record>/<xxs_postscript> 及未闭合的
- * <prelude>）、去掉 <imgthink> 块和 HTML 注释、把挤成一团没有换行的正文按标签结构还原分段，
- * 最后收敛多余空行。默认行为对齐 ovo 的默认过滤项：不展开 title###/image### 装饰标签，
- * 不处理用户自定义标签（GG 这边暂时没有对应设置界面）。解析中任何一步出错都直接回退到
- * 清洗前的文本，绝不让"复制正文"因为格式解析失败而拿不到东西。
+ * 拆掉 OVO 的分幕外壳（<act_curtain>，保留幕内正文、丢掉标签本身，这两项始终处理），再按
+ * [options] 决定要不要去思维链类标签、<imgthink> 块、HTML 注释、title###/image### 装饰标签、
+ * 要不要把挤成一团没有换行的正文重新分行。不处理用户自定义标签（GG 这边暂时没有对应设置
+ * 界面）。解析中任何一步出错都直接回退到清洗前的文本，绝不让"复制正文"因为格式解析失败而
+ * 拿不到东西。
  */
-fun cleanCapturedText(text: String): String {
+fun cleanCapturedText(text: String, options: CaptureTextFilterOptions = CaptureTextFilterOptions()): String {
     if (text.isBlank()) return text
     return runCatching {
         // 顺序跟 ovo-parser 的 parse() 对齐：先展开分段 JSON、拆分幕，再趁标签还在时把挤成一团
@@ -21,9 +48,9 @@ fun cleanCapturedText(text: String): String {
         // 的标签也能正常分行），最后才去掉思维链一类会被整段丢弃的标签。
         var t = unwrapSegmentJson(text) ?: text
         t = stripActCurtainTags(t)
-        t = restoreBreaks(t)
+        if (options.reflow) t = restoreBreaks(t)
         t = normalizeContentParagraphSpacing(t)
-        t = applyDefaultTagFilter(t)
+        t = applyTagFilter(t, options)
         t = normalizeContentParagraphSpacing(t)
         t
     }.getOrDefault(text)
@@ -170,21 +197,28 @@ private fun stripTagBlocks(text: String, tag: String): String {
     return t
 }
 
-// 默认过滤项对齐 ovo-parser 的 defaults：thinking/comments/imgthink 开，imgtags/custom 关。
-// xxs_postscript（防截断插件留下的后记标签）跟思维链归一类，一并丢弃。
-private fun applyDefaultTagFilter(text: String): String {
-    var t = repairPreludeBoundary(text)
-    preludeOpenerRegex.find(t)?.let { opener ->
-        val realContentStart = findOpeningTagOutsideCode(t, "content", opener.value.length)
-        if (realContentStart >= 0) t = t.substring(realContentStart)
+// xxs_postscript（防截断插件留下的后记标签）跟思维链归一类，一并受 stripThinking 控制。
+private fun applyTagFilter(text: String, options: CaptureTextFilterOptions): String {
+    var t = text
+    if (options.stripThinking) {
+        t = repairPreludeBoundary(t)
+        preludeOpenerRegex.find(t)?.let { opener ->
+            val realContentStart = findOpeningTagOutsideCode(t, "content", opener.value.length)
+            if (realContentStart >= 0) t = t.substring(realContentStart)
+        }
+        for (tag in listOf("thinking", "blend", "electric", "rainchain", "story-record", "xxs_postscript")) {
+            t = stripTagBlocks(t, tag)
+        }
     }
-    for (tag in listOf("thinking", "blend", "electric", "rainchain", "story-record", "xxs_postscript")) {
-        t = stripTagBlocks(t, tag)
+    if (options.stripImgthink) t = stripTagBlocks(t, "imgthink")
+    if (options.stripComments) {
+        t = t.replace(Regex("<!--[\\s\\S]*?-->"), "")
+        val openComment = t.indexOf("<!--")
+        if (openComment >= 0) t = t.substring(0, openComment) // 断线时可能留下未闭合的半截草稿
     }
-    t = stripTagBlocks(t, "imgthink")
-    t = t.replace(Regex("<!--[\\s\\S]*?-->"), "")
-    val openComment = t.indexOf("<!--")
-    if (openComment >= 0) t = t.substring(0, openComment) // 断线时可能留下未闭合的半截草稿
+    if (options.stripImgTags) {
+        t = t.replace(Regex("^[ \t]*(?:title|image)###.*?###[ \t]*$", RegexOption.MULTILINE), "")
+    }
     t = t.replace(Regex("[ \t]+$", RegexOption.MULTILINE), "").replace(Regex("\n{3,}"), "\n\n")
     t = t.replace(Regex("^(?:[ \t]*\n)+"), "").replace(Regex("\\s+$"), "")
     return t

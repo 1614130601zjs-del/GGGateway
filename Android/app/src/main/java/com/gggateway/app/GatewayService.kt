@@ -17,10 +17,12 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.gggateway.gateway.Appearance
 import com.gggateway.gateway.CaptureCategory
+import com.gggateway.gateway.CaptureTextFilterOptions
 import com.gggateway.gateway.GatewayPhase
 import com.gggateway.gateway.InvocationStatus
 import com.gggateway.gateway.LogLevel
 import com.gggateway.gateway.OverlayStyle
+import com.gggateway.gateway.cleanCapturedText
 import com.gggateway.gateway.decodeCapturedText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -232,7 +234,8 @@ class GatewayService : Service() {
                 return@launch
             }
             val merged = withContext(Dispatchers.IO) { runtime.captures.detail(summary.id) }?.clientMergedResponse
-            val decoded = merged?.let { decodeCapturedText(summary.protocolKind, it) }
+            val options = CaptureTextFilterOptions.from(runtime.state.snapshot.config)
+            val decoded = merged?.let { decodeCapturedText(summary.protocolKind, it) }?.let { cleanCapturedText(it, options) }
             if (decoded.isNullOrBlank()) {
                 callback(LatestCaptureResult.Empty)
             } else {

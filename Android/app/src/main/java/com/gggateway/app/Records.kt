@@ -127,6 +127,8 @@ import com.gggateway.gateway.CaptureCategory
 import com.gggateway.gateway.CaptureSummary
 import com.gggateway.gateway.CapturePreview
 import com.gggateway.gateway.Catalog
+import com.gggateway.gateway.CaptureTextFilterOptions
+import com.gggateway.gateway.cleanCapturedText
 import com.gggateway.gateway.decodeCapturedText
 import com.gggateway.gateway.GatewayPhase
 import com.gggateway.gateway.InvocationCounts
@@ -2006,9 +2008,12 @@ internal fun CaptureScreen(runtime: BridgeRuntime, nav: BridgeNavigation, id: St
     val fragmentsTruncated = remember(fragments, fragmentLimitReached) {
         fragmentLimitReached || fragments.any { it.trimEnd().endsWith(captureTruncationNotice) }
     }
+    val preferences by runtime.state.state.collectAsStateWithLifecycle()
+    val filterOptions = remember(preferences.config) { CaptureTextFilterOptions.from(preferences.config) }
     // 上游始终以 Gemini 协议落盘（无论客户端用的是哪种协议），只有返回客户端的合并结果才按客户端协议解析。
-    val decodedText = remember(merged, side, entry.summary.protocolKind) {
+    val decodedText = remember(merged, side, entry.summary.protocolKind, filterOptions) {
         decodeCapturedText(if (side == CaptureSide.UPSTREAM) "Gemini" else entry.summary.protocolKind, merged)
+            ?.let { cleanCapturedText(it, filterOptions) }
     }
     val modes = remember(preview, merged, fragments, fragmentLimitReached, decodedText, entry.summary.stream) {
         buildList {

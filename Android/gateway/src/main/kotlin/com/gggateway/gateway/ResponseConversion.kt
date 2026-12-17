@@ -284,7 +284,8 @@ internal class ResponseConversion(
  * 把捕获记录里保存的"合并结果"（协议原始 JSON，OpenAI 的 choices[].message.content 或
  * Gemini 的 candidates[].content.parts[].text）解析成人能直接读的正文，供悬浮球卡片和
  * 捕获详情页的"复制正文"使用。解析不出来（格式不对、被拦截且没有候选等）时返回 null，
- * 调用方应回退到展示原始合并结果。
+ * 调用方应回退到展示原始合并结果。只负责把协议 JSON 剥开，不做分幕/标签过滤——过滤项可由
+ * 用户在设置里开关，调用方应把这里的返回值再传给 cleanCapturedText(text, options)。
  */
 fun decodeCapturedText(protocolKind: String, merged: String): String? {
     if (merged.isBlank()) return null
@@ -302,5 +303,5 @@ fun decodeCapturedText(protocolKind: String, merged: String): String? {
     } else {
         json["choices"][0]["message"]["content"].text
     }
-    return text?.takeIf(String::isNotBlank)?.let(::cleanCapturedText)
+    return text?.takeIf(String::isNotBlank)
 }

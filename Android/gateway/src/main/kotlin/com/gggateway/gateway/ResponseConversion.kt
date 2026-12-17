@@ -302,5 +302,5 @@ fun decodeCapturedText(protocolKind: String, merged: String): String? {
     } else {
         json["choices"][0]["message"]["content"].text
     }
-    return text?.takeIf(String::isNotBlank)
+    return text?.takeIf(String::isNotBlank)?.let(::cleanCapturedText)
 }
